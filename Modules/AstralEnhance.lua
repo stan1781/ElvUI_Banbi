@@ -861,7 +861,8 @@ local function ToggleRun()
     end
 end
 
-local panelUserHidden = false
+-- Start hidden each login; open only via /ae (or start).
+local panelUserHidden = true
 local EnsurePanel -- forward decl for ShowPanel/TogglePanel
 
 local function ShowPanel()
@@ -997,13 +998,16 @@ end
 local slashRegistered = false
 
 local function OnEnable()
+    panelUserHidden = true
     EnsurePanel()
     local cfg = Cfg()
     if cfg and cfg.anchor and panel then
         panel:ClearAllPoints()
         panel:SetPoint(cfg.anchor, UIParent, cfg.relAnchor or cfg.anchor, cfg.posX or 280, cfg.posY or 80)
     end
-    UpdatePanelVisibility()
+    if panel then
+        panel:Hide()
+    end
     if not eventFrame then
         eventFrame = CreateFrame("Frame")
         eventFrame:SetScript("OnEvent", OnEvent)
