@@ -33,8 +33,18 @@ local function CreateIconFrame(frame, index)
             GameTooltip:SetHyperlink(self.itemLink)
             GameTooltip:Show()
         elseif (self.spellID) then
+            -- 3.3.5 的 GetSpellLink(数字) 只认法术书序号，传入法术 ID 会得到 nil，SetHyperlink 因此报错
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:SetHyperlink(GetSpellLink(self.spellID))
+            if GetSpellInfo(self.spellID) then
+                GameTooltip:SetHyperlink("spell:" .. self.spellID)
+            else
+                local _, itemLink = GetItemInfo(self.spellID)
+                if itemLink then
+                    GameTooltip:SetHyperlink(itemLink)
+                else
+                    GameTooltip:SetText(self.title or "未知附魔")
+                end
+            end
             GameTooltip:Show()
         elseif (self.title) then
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
