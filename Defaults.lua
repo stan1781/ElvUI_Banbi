@@ -254,6 +254,12 @@ addon.defaults = {
                 enabled = true,
                 fontSize = 0, -- 0 = follow ElvUI bags itemLevel font size
             },
+            corruptionLoot = {
+                enabled = false,
+                farmMode = false,
+                chatFeedback = true,
+                minCorruption = 1, -- auto Need/loot when corruption >= this
+            },
             friendSync = {
                 enabled = true,
             },

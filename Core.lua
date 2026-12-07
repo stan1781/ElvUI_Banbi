@@ -392,7 +392,17 @@ function addon.core:OnInitialize()
         addon:Migrate()
     end
 
-    self:RegisterChatCommand("banbi", function()
+    self:RegisterChatCommand("banbi", function(input)
+        input = type(input) == "string" and input:match("^%s*(.-)%s*$") or ""
+        if input ~= "" then
+            input = input:lower()
+            if input == "ac" then
+                if addon.ToggleCorruptionLootFarmMode then
+                    addon.ToggleCorruptionLootFarmMode()
+                end
+                return
+            end
+        end
         addon:OpenOptions()
     end)
     self:RegisterChatCommand("banbilegacy", function()
