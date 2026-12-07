@@ -192,6 +192,10 @@ addon.defaults = {
             autoVendor = {
                 enabled = true,
             },
+            -- Module master switch; per-character item lives in char.bankTransfer.
+            bankTransfer = {
+                enabled = true,
+            },
             infoBar = {
                 enabled = true,
                 fontSize = 12,
@@ -318,6 +322,12 @@ addon.defaults = {
             buyList = {},               -- extra items only; 主脑任务 preset is built-in
             sellListText = "",
             buyListText = "",
+        },
+        -- Per-character single-item bank deposit/withdraw.
+        bankTransfer = {
+            itemID = 0,
+            interval = 0.2,
+            chatFeedback = true,
         },
     },
     global = {

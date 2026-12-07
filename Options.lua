@@ -330,19 +330,22 @@ local function BuildOptions()
             vendor = BuildTabFromFeatures(L["Vendor"] or "Vendor", 2, {
                 "autoVendor",
             }, false),
-            social = BuildTabFromFeatures(L["Social"] or "Social", 3, {
+            bank = BuildTabFromFeatures(L["Bank"] or "Bank", 3, {
+                "bankTransfer",
+            }, false),
+            social = BuildTabFromFeatures(L["Social"] or "Social", 4, {
                 "chatEnhance",
                 "friendSync",
                 "friendsMenuXP",
             }, false),
-            equipment = BuildTabFromFeatures(L["Equipment"] or "Equipment", 4, {
+            equipment = BuildTabFromFeatures(L["Equipment"] or "Equipment", 5, {
                 "inspectPanel",
                 "itemInfo", -- 未进 TOC 时 GetFeature 为 nil，分区自动跳过
                 "equipmentHelper",
                 "bagCorruption",
                 "corruptionLoot",
             }, false),
-            combat = BuildTabFromFeatures(L["Combat"] or "Combat", 5, {
+            combat = BuildTabFromFeatures(L["Combat"] or "Combat", 6, {
                 "runeBar",
                 "astralEnhance",
                 "autoTrack",
