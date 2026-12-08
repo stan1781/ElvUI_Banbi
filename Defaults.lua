@@ -323,9 +323,11 @@ addon.defaults = {
             sellListText = "",
             buyListText = "",
         },
-        -- Per-character single-item bank deposit/withdraw.
+        -- Per-character bank deposit/withdraw (one or more item IDs).
         bankTransfer = {
-            itemID = 0,
+            itemID = 0, -- legacy single ID; migrated into itemIDsText
+            itemIDsText = "",
+            itemIDs = {},
             interval = 0.2,
             chatFeedback = true,
         },

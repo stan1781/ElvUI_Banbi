@@ -1,4 +1,4 @@
--- Single-item personal bank deposit / withdraw (manual; requires bank open).
+-- Multi-item personal bank deposit / withdraw (manual; requires bank open).
 -- Settings are per-character (char.bankTransfer).
 
 local addon = ElvUI_Banbi
@@ -21,6 +21,8 @@ local GetItemInfo = GetItemInfo
 local InCombatLockdown = InCombatLockdown
 local UseContainerItem = UseContainerItem
 local format = string.format
+local gmatch = string.gmatch
+local gsub = string.gsub
 local match = string.match
 local tonumber = tonumber
 local tostring = tostring
@@ -28,6 +30,10 @@ local type = type
 local unpack = unpack
 local tinsert = table.insert
 local tremove = table.remove
+local tconcat = table.concat
+local tsort = table.sort
+local pairs = pairs
+local next = next
 
 local BANK_CONTAINER = BANK_CONTAINER or -1
 local NUM_BAG_SLOTS = NUM_BAG_SLOTS or 4
@@ -72,15 +78,6 @@ local function TransferInterval()
     return DEFAULT_INTERVAL
 end
 
-local function ConfiguredItemID()
-    local cfg = Cfg()
-    local id = cfg and tonumber(cfg.itemID)
-    if id and id > 0 then
-        return id
-    end
-    return nil
-end
-
 local function ParseItemID(text)
     if not text or text == "" then
         return nil
@@ -90,6 +87,99 @@ local function ParseItemID(text)
         id = match(text, "^%s*(%d+)%s*$")
     end
     return tonumber(id)
+end
+
+local function ParseItemIDsText(text)
+    local list = {}
+    text = tostring(text or "")
+    for id in gmatch(text, "|Hitem:(%d+)") do
+        id = tonumber(id)
+        if id and id > 0 then
+            list[id] = true
+        end
+    end
+    -- Strip colorized item links, then collect bare numeric IDs.
+    local plain = gsub(text, "|c%x+|H.-|h.-|h|r", " ")
+    plain = gsub(plain, "|H.-|h.-|h", " ")
+    plain = gsub(plain, "[,;%s]+", "\n")
+    for line in gmatch(plain .. "\n", "(.-)\n") do
+        local id = match(line, "^%s*(%d+)%s*$")
+        id = tonumber(id)
+        if id and id > 0 then
+            list[id] = true
+        end
+    end
+    return list
+end
+
+local function SortedItemIDs(itemSet)
+    local ids = {}
+    if type(itemSet) == "table" then
+        for id in pairs(itemSet) do
+            if tonumber(id) and tonumber(id) > 0 then
+                tinsert(ids, tonumber(id))
+            end
+        end
+    end
+    tsort(ids)
+    return ids
+end
+
+local function FormatItemIDsText(itemSet)
+    return tconcat(SortedItemIDs(itemSet), "\n")
+end
+
+local function EnsureItemIDs()
+    local cfg = Cfg()
+    if not cfg then
+        return {}
+    end
+
+    if type(cfg.itemIDsText) == "string" and cfg.itemIDsText ~= "" then
+        cfg.itemIDs = ParseItemIDsText(cfg.itemIDsText)
+        return cfg.itemIDs
+    end
+
+    -- Migrate legacy single itemID (ignore empty/0).
+    local legacy = tonumber(cfg.itemID)
+    if legacy and legacy > 0 then
+        cfg.itemIDs = { [legacy] = true }
+        cfg.itemIDsText = tostring(legacy)
+        cfg.itemID = 0
+        return cfg.itemIDs
+    end
+
+    if type(cfg.itemIDs) ~= "table" then
+        cfg.itemIDs = {}
+    end
+    cfg.itemIDsText = cfg.itemIDsText or ""
+    if cfg.itemIDsText == "" and next(cfg.itemIDs) then
+        cfg.itemIDsText = FormatItemIDsText(cfg.itemIDs)
+    elseif cfg.itemIDsText == "" then
+        cfg.itemIDs = {}
+    end
+    return cfg.itemIDs
+end
+
+local function ConfiguredItemIDs()
+    return EnsureItemIDs()
+end
+
+local function ItemLabel()
+    local ids = SortedItemIDs(ConfiguredItemIDs())
+    local n = #ids
+    if n == 0 then
+        return L["BankTransfer: unset item"] or "未设置物品"
+    end
+    if n > 3 then
+        return format(L["BankTransfer: n items"] or "%d 种物品", n)
+    end
+    local names = {}
+    for i = 1, n do
+        local name = GetItemInfo(ids[i])
+        tinsert(names, name or tostring(ids[i]))
+    end
+    return tconcat(names, "/")
 end
 
 local function GetSlotItemID(bag, slot)
@@ -211,12 +301,12 @@ local function ForEachBankSlot(callback)
     end
 end
 
-local function BuildQueue(transferMode, itemID)
+local function BuildQueue(transferMode, itemSet)
     ClearQueue()
     local walker = transferMode == "withdraw" and ForEachBankSlot or ForEachBagSlot
     walker(function(bag, slot)
         local id = GetSlotItemID(bag, slot)
-        if id ~= itemID then
+        if not id or not itemSet[id] then
             return
         end
         local texture, _, locked = GetContainerItemInfo(bag, slot)
@@ -226,7 +316,7 @@ local function BuildQueue(transferMode, itemID)
         tinsert(queue, {
             bag = bag,
             slot = slot,
-            id = itemID,
+            id = id,
             lockRetries = 0,
         })
     end)
@@ -367,8 +457,8 @@ local function StartTransfer(transferMode)
         return
     end
 
-    local itemID = ConfiguredItemID()
-    if not itemID then
+    local itemSet = ConfiguredItemIDs()
+    if not next(itemSet) then
         Print(L["BankTransfer: no item"] or "请先在设置中填写要存取的物品 ID（或粘贴物品链接）。")
         return
     end
@@ -377,7 +467,7 @@ local function StartTransfer(transferMode)
     mode = transferMode
     movedCount = 0
     warnedCursor = false
-    BuildQueue(transferMode, itemID)
+    BuildQueue(transferMode, itemSet)
 
     if #queue == 0 then
         FinishTransfer(nil)
@@ -385,14 +475,13 @@ local function StartTransfer(transferMode)
     end
 
     if ChatEnabled() then
-        local name = GetItemInfo(itemID)
         local action = transferMode == "deposit"
             and (L["BankTransfer: deposit verb"] or "存入")
             or (L["BankTransfer: withdraw verb"] or "取出")
         Print(format(
             L["BankTransfer: starting"] or "开始%s %s（%d 格）…",
             action,
-            name or tostring(itemID),
+            ItemLabel(),
             #queue
         ))
     end
@@ -462,15 +551,6 @@ local function StyleElvBagButton(btn, texture)
     end
 end
 
-local function ItemLabel()
-    local id = ConfiguredItemID()
-    if not id then
-        return L["BankTransfer: unset item"] or "未设置物品"
-    end
-    local name = GetItemInfo(id)
-    return name or tostring(id)
-end
-
 local function RefreshBagButtonTooltips()
     local B = GetBagsModule()
     local f = B and B.BagFrame
@@ -478,17 +558,13 @@ local function RefreshBagButtonTooltips()
         return
     end
     local label = ItemLabel()
-    if f.banbiBankDepositButton then
-        f.banbiBankDepositButton.ttText = L["Bag button: bank deposit"] or "存入银行"
-        f.banbiBankDepositButton.ttText2 = format(
-            L["Bag button: bank deposit tip"] or "左键：将背包中的「%s」全部存入个人银行。右键：停止。需先打开银行。",
-            label
-        )
-    end
-    if f.banbiBankWithdrawButton then
-        f.banbiBankWithdrawButton.ttText = L["Bag button: bank withdraw"] or "取出银行"
-        f.banbiBankWithdrawButton.ttText2 = format(
-            L["Bag button: bank withdraw tip"] or "左键：将银行中的「%s」全部取出到背包。右键：停止。需先打开银行。",
+    local btn = f.banbiBankTransferButton
+    if btn then
+        btn.ttText = L["Bag button: bank transfer"] or "银行存取"
+        btn.ttText2 = format(
+            L["Bag button: bank transfer tip"]
+                or "左键：将背包中的「%s」全部存入个人银行。右键：将银行中的「%s」全部取出到背包。需先打开银行。",
+            label,
             label
         )
     end
@@ -514,6 +590,41 @@ local function UpdateSearchBox(f, leftmost)
     end
 end
 
+local function RetireLegacyBankButtons(f)
+    -- Older builds used separate deposit + withdraw buttons.
+    if f.banbiBankWithdrawButton then
+        f.banbiBankWithdrawButton:Hide()
+        f.banbiBankWithdrawButton:ClearAllPoints()
+        f.banbiBankWithdrawButton = nil
+    end
+    if f.banbiBankDepositButton then
+        if not f.banbiBankTransferButton then
+            f.banbiBankTransferButton = f.banbiBankDepositButton
+        else
+            f.banbiBankDepositButton:Hide()
+            f.banbiBankDepositButton:ClearAllPoints()
+        end
+        f.banbiBankDepositButton = nil
+    end
+end
+
+local function BindBankTransferButton(btn)
+    StyleElvBagButton(btn, "Interface\\Icons\\INV_Misc_Bag_10")
+    btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    btn:SetScript("OnEnter", function(self)
+        RefreshBagButtonTooltips()
+        BagTooltipShow(self)
+    end)
+    btn:SetScript("OnLeave", GameTooltip_Hide)
+    btn:SetScript("OnClick", function(_, button)
+        if button == "RightButton" then
+            StartTransfer("withdraw")
+        else
+            StartTransfer("deposit")
+        end
+    end)
+end
+
 local function AttachBagButtons()
     local E = addon:GetE()
     local B = GetBagsModule()
@@ -526,57 +637,26 @@ local function AttachBagButtons()
         return false
     end
 
-    if f.banbiBankDepositButton and f.banbiBankWithdrawButton then
-        f.banbiBankDepositButton:ClearAllPoints()
-        f.banbiBankDepositButton:Point("RIGHT", LeftmostBanbiAnchor(f), "LEFT", -5, 0)
-        f.banbiBankWithdrawButton:ClearAllPoints()
-        f.banbiBankWithdrawButton:Point("RIGHT", f.banbiBankDepositButton, "LEFT", -5, 0)
-        UpdateSearchBox(f, f.banbiBankWithdrawButton)
+    RetireLegacyBankButtons(f)
+
+    if f.banbiBankTransferButton then
+        BindBankTransferButton(f.banbiBankTransferButton)
+        f.banbiBankTransferButton:ClearAllPoints()
+        f.banbiBankTransferButton:Point("RIGHT", LeftmostBanbiAnchor(f), "LEFT", -5, 0)
+        UpdateSearchBox(f, f.banbiBankTransferButton)
         RefreshBagButtonTooltips()
-        f.banbiBankDepositButton:Show()
-        f.banbiBankWithdrawButton:Show()
+        f.banbiBankTransferButton:Show()
         bagButtonsAttached = true
         return true
     end
 
-    -- Order (right → left): … / AutoVendor buttons / deposit / withdraw / search
-    local depositBtn = CreateFrame("Button", "ElvUI_Banbi_BagBankDepositButton", f.holderFrame)
-    StyleElvBagButton(depositBtn, "Interface\\Icons\\INV_Misc_Bag_10")
-    depositBtn:Point("RIGHT", anchor, "LEFT", -5, 0)
-    depositBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    depositBtn:SetScript("OnEnter", function(self)
-        RefreshBagButtonTooltips()
-        BagTooltipShow(self)
-    end)
-    depositBtn:SetScript("OnLeave", GameTooltip_Hide)
-    depositBtn:SetScript("OnClick", function(_, button)
-        if button == "RightButton" then
-            StopTransfer(false)
-        else
-            StartTransfer("deposit")
-        end
-    end)
-    f.banbiBankDepositButton = depositBtn
+    -- Order (right → left): … / AutoVendor buttons / bank transfer / search
+    local transferBtn = CreateFrame("Button", "ElvUI_Banbi_BagBankTransferButton", f.holderFrame)
+    BindBankTransferButton(transferBtn)
+    transferBtn:Point("RIGHT", anchor, "LEFT", -5, 0)
+    f.banbiBankTransferButton = transferBtn
 
-    local withdrawBtn = CreateFrame("Button", "ElvUI_Banbi_BagBankWithdrawButton", f.holderFrame)
-    StyleElvBagButton(withdrawBtn, "Interface\\Icons\\INV_Misc_Bag_08")
-    withdrawBtn:Point("RIGHT", depositBtn, "LEFT", -5, 0)
-    withdrawBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    withdrawBtn:SetScript("OnEnter", function(self)
-        RefreshBagButtonTooltips()
-        BagTooltipShow(self)
-    end)
-    withdrawBtn:SetScript("OnLeave", GameTooltip_Hide)
-    withdrawBtn:SetScript("OnClick", function(_, button)
-        if button == "RightButton" then
-            StopTransfer(false)
-        else
-            StartTransfer("withdraw")
-        end
-    end)
-    f.banbiBankWithdrawButton = withdrawBtn
-
-    UpdateSearchBox(f, withdrawBtn)
+    UpdateSearchBox(f, transferBtn)
     RefreshBagButtonTooltips()
     bagButtonsAttached = true
     return true
@@ -587,6 +667,9 @@ local function HideBagButtons()
     local f = B and B.BagFrame
     if not f then
         return
+    end
+    if f.banbiBankTransferButton then
+        f.banbiBankTransferButton:Hide()
     end
     if f.banbiBankDepositButton then
         f.banbiBankDepositButton:Hide()
@@ -706,7 +789,7 @@ addon:RegisterFeature(KEY, {
     end,
     desc = function()
         return L["Bank Transfer Desc"]
-            or "打开个人银行后，一键将配置的单一物品全部存入或取出。不自动执行。"
+            or "打开个人银行后，一键将配置的物品全部存入或取出。支持多个 ID。不自动执行。"
     end,
     OnEnable = OnEnable,
     OnDisable = OnDisable,
@@ -715,22 +798,21 @@ addon:RegisterFeature(KEY, {
         C:AddEditBox(section, {
             label = L["Bank item ID"] or "存取物品 ID",
             desc = L["Bank item ID desc"]
-                or "填写物品 ID，或粘贴物品链接。仅处理这一种物品。",
+                or "可填多个：每行一个，或用逗号/空格分隔；也可粘贴物品链接。清空则不处理任何物品。",
+            multiline = 4,
             getFunc = function()
+                EnsureItemIDs()
                 local cfg = Cfg()
-                local id = cfg and tonumber(cfg.itemID)
-                if id and id > 0 then
-                    return tostring(id)
-                end
-                return ""
+                return (cfg and cfg.itemIDsText) or ""
             end,
             setFunc = function(val)
                 local cfg = Cfg()
                 if not cfg then
                     return
                 end
-                local id = ParseItemID(val) or tonumber(val)
-                cfg.itemID = (id and id > 0) and id or 0
+                cfg.itemIDsText = tostring(val or "")
+                cfg.itemIDs = ParseItemIDsText(cfg.itemIDsText)
+                cfg.itemID = 0
                 RefreshBagButtonTooltips()
             end,
         })
