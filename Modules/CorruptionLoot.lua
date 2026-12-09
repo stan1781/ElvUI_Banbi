@@ -14,16 +14,23 @@ local ConfirmLootSlot = ConfirmLootSlot
 local StaticPopup_OnClick = StaticPopup_OnClick
 local SendChatMessage = SendChatMessage
 local format = string.format
+local tonumber = tonumber
+local tremove = table.remove
+local wipe = wipe
 
 local AOELOOT_CMD = ".aoeloot on"
 local AOELOOT_DELAY = 2
+local DEFAULT_LOOT_INTERVAL = 0.3
+local MIN_LOOT_INTERVAL = 0.1
+local MAX_LOOT_INTERVAL = 1.0
 
 local active = false
 local eventFrame
 local lootPass = 0
-local reportedSlots = {}
 local aoeLootToken = 0
 local aoeLootSent = false
+local lootToken = 0
+local lootQueue = {}
 
 local function Cfg()
     return addon:GetFeatureConfig(KEY)
@@ -49,6 +56,21 @@ local function AutoAoeLootOn()
     return not cfg or cfg.autoAoeLoot ~= false
 end
 
+local function LootInterval()
+    local cfg = Cfg()
+    local n = cfg and tonumber(cfg.lootInterval)
+    if not n then
+        return DEFAULT_LOOT_INTERVAL
+    end
+    if n < MIN_LOOT_INTERVAL then
+        return MIN_LOOT_INTERVAL
+    end
+    if n > MAX_LOOT_INTERVAL then
+        return MAX_LOOT_INTERVAL
+    end
+    return n
+end
+
 local function After(delay, fn)
     if addon.core and addon.core.ScheduleTimer then
         return addon.core:ScheduleTimer(fn, delay)
@@ -62,6 +84,15 @@ local function After(delay, fn)
             fn()
         end
     end)
+end
+
+local function StopLootQueue()
+    lootToken = lootToken + 1
+    if wipe then
+        wipe(lootQueue)
+    else
+        lootQueue = {}
+    end
 end
 
 local function SendAoeLootOn()
@@ -121,9 +152,37 @@ local function SlotLabel(slot, link)
     return format("#%d", slot)
 end
 
--- Loot every remaining slot. BoP items fire LOOT_BIND_CONFIRM and pause the rest;
--- after auto-confirm we call this again to continue.
-local function ProcessLootWindow(chatReport)
+local function ProcessNextLoot()
+    if not active or not FarmModeOn() then
+        StopLootQueue()
+        return
+    end
+    if #lootQueue == 0 then
+        return
+    end
+
+    local slot = tremove(lootQueue, 1)
+    local link = GetLootSlotLink and GetLootSlotLink(slot)
+    Print(format(L["CorruptionLoot: loot"] or "拾取 %s", SlotLabel(slot, link)))
+    LootSlot(slot)
+    ConfirmSlot(slot)
+
+    local token = lootToken
+    After(0.05, function()
+        if token == lootToken then
+            ConfirmSlot(slot)
+        end
+    end)
+    After(LootInterval(), function()
+        if token ~= lootToken then
+            return
+        end
+        ClickLootBindPopups()
+        ProcessNextLoot()
+    end)
+end
+
+local function StartLootQueue()
     if not active or not FarmModeOn() then
         return
     end
@@ -136,26 +195,11 @@ local function ProcessLootWindow(chatReport)
         return
     end
 
+    StopLootQueue()
     for i = n, 1, -1 do
-        if chatReport and not reportedSlots[i] then
-            reportedSlots[i] = true
-            local link = GetLootSlotLink and GetLootSlotLink(i)
-            Print(format(L["CorruptionLoot: loot"] or "拾取 %s", SlotLabel(i, link)))
-        end
-        LootSlot(i)
-        ConfirmSlot(i)
+        lootQueue[#lootQueue + 1] = i
     end
-end
-
-local function ScheduleContinue()
-    After(0.05, function()
-        ClickLootBindPopups()
-        ProcessLootWindow(false)
-    end)
-    After(0.2, function()
-        ClickLootBindPopups()
-        ProcessLootWindow(false)
-    end)
+    ProcessNextLoot()
 end
 
 local function OnEvent(_, event, arg1)
@@ -168,23 +212,23 @@ local function OnEvent(_, event, arg1)
             return
         end
         ConfirmSlot(arg1)
-        ScheduleContinue()
+        After(0.05, function()
+            ConfirmSlot(arg1)
+        end)
         return
     end
     if event == "LOOT_OPENED" then
         lootPass = lootPass + 1
-        reportedSlots = {}
         local pass = lootPass
         After(0, function()
             if pass == lootPass then
-                ProcessLootWindow(true)
-                ScheduleContinue()
+                StartLootQueue()
             end
         end)
         return
     end
     if event == "LOOT_CLOSED" then
-        reportedSlots = {}
+        StopLootQueue()
         return
     end
 end
@@ -211,7 +255,7 @@ end
 local function OnDisable()
     active = false
     aoeLootToken = aoeLootToken + 1
-    reportedSlots = {}
+    StopLootQueue()
     if eventFrame then
         eventFrame:UnregisterAllEvents()
     end
@@ -290,6 +334,26 @@ addon:RegisterFeature(KEY, {
                 end
                 if val then
                     ScheduleAoeLootOn(true)
+                end
+            end,
+            disabled = function()
+                return not addon:IsFeatureEnabled(KEY)
+            end,
+        })
+        C:AddSlider(section, {
+            label = L["CorruptionLoot loot interval"] or "拾取间隔（秒）",
+            desc = L["CorruptionLoot loot interval desc"]
+                or "相邻两件物品的自动拾取间隔；过短可能掉线，过长会变慢。",
+            min = MIN_LOOT_INTERVAL,
+            max = MAX_LOOT_INTERVAL,
+            step = 0.05,
+            getFunc = function()
+                return LootInterval()
+            end,
+            setFunc = function(val)
+                local cfg = Cfg()
+                if cfg then
+                    cfg.lootInterval = tonumber(val) or DEFAULT_LOOT_INTERVAL
                 end
             end,
             disabled = function()
