@@ -47,6 +47,20 @@ FriendsMenuXP_Buttons["IGNORE"] = {
 	--show = NoSelfShow,
 };
 
+FriendsMenuXP_Buttons["LFG_BLOCK"] = {
+	text = FMXP_BUTTON_LFG_BLOCK,
+	func = function(name)
+		local E = ElvUI and ElvUI[1]
+		local esf = E and E.GetModule and E:GetModule("Enhanced_SystemMessageFilter", true)
+		if not esf or not esf.AddBlockedPlayerManual then
+			DEFAULT_CHAT_FRAME:AddMessage("|cff1784d1[LFG屏蔽]|r ElvUI_Enhanced 未加载或模块不可用。")
+			return
+		end
+		esf:AddBlockedPlayerManual(name)
+	end,
+	show = NoSelfShow,
+};
+
 FriendsMenuXP_Buttons["REPORT_SPAM"] = {
 	text = REPORT_SPAM
 	,
@@ -247,6 +261,7 @@ FriendsMenuXP_ButtonSet["NORMAL"] = {
 	"WHISPER",
 	"INVITE",
 	"IGNORE",
+	"LFG_BLOCK",
 	"PROMOTE",
 	"REPORT_SPAM",
 	"ADD_FRIEND",

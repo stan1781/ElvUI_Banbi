@@ -15,4 +15,5 @@ if ( GetLocale() == "zhCN" ) then
 	FMXP_BUTTON_LOOT_PROMOTE = "设为拾取者"
 	FMXP_BUTTON_ACHIEVEMENTS = "对比成就"
 	FMXP_BUTTON_ARMORY = "英雄榜"
+	FMXP_BUTTON_LFG_BLOCK = "加入LFG屏蔽"
 end
