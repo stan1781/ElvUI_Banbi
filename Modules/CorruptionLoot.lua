@@ -6,14 +6,11 @@ local L = addon.L
 local KEY = "corruptionLoot"
 
 local CreateFrame = CreateFrame
-local GetLootSlotLink = GetLootSlotLink
 local GetNumLootItems = GetNumLootItems
 local LootSlot = LootSlot
-local LootSlotIsCoin = LootSlotIsCoin
 local ConfirmLootSlot = ConfirmLootSlot
 local StaticPopup_OnClick = StaticPopup_OnClick
 local SendChatMessage = SendChatMessage
-local format = string.format
 local tonumber = tonumber
 local tremove = table.remove
 local wipe = wipe
@@ -142,16 +139,6 @@ local function ConfirmSlot(slot)
     ClickLootBindPopups()
 end
 
-local function SlotLabel(slot, link)
-    if link and link ~= "" then
-        return link
-    end
-    if LootSlotIsCoin and LootSlotIsCoin(slot) then
-        return L["CorruptionLoot: coin"] or "金币"
-    end
-    return format("#%d", slot)
-end
-
 local function ProcessNextLoot()
     if not active or not FarmModeOn() then
         StopLootQueue()
@@ -162,8 +149,6 @@ local function ProcessNextLoot()
     end
 
     local slot = tremove(lootQueue, 1)
-    local link = GetLootSlotLink and GetLootSlotLink(slot)
-    Print(format(L["CorruptionLoot: loot"] or "拾取 %s", SlotLabel(slot, link)))
     LootSlot(slot)
     ConfirmSlot(slot)
 
@@ -363,7 +348,7 @@ addon:RegisterFeature(KEY, {
         C:AddToggle(section, {
             label = L["Chat feedback"] or "聊天栏反馈",
             desc = L["CorruptionLoot chat feedback desc"]
-                or "拾取与模式开关时在聊天栏提示。",
+                or "模式开关与范围拾取命令时在聊天栏提示（物品拾取用游戏自带信息）。",
             getFunc = function()
                 local cfg = Cfg()
                 return not cfg or cfg.chatFeedback ~= false
