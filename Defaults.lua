@@ -262,7 +262,8 @@ addon.defaults = {
                 enabled = false,
                 farmMode = false,
                 chatFeedback = true,
-                minCorruption = 1, -- auto Need/loot when corruption >= this
+                autoAoeLoot = true, -- login: SendChatMessage(".aoeloot on")
+                minCorruption = 1, -- unused; kept for old profiles
             },
             friendSync = {
                 enabled = true,

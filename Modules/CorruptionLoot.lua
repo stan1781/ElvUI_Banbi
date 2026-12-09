@@ -1,54 +1,35 @@
--- ElvUI_Banbi — farm mode: Need/loot corrupted gear, Pass/skip normal gear.
+-- ElvUI_Banbi — farm mode: auto-loot every corpse slot (gear/mats/coin).
 
 local ADDON_NAME, addon = ...
 local L = addon.L
 
 local KEY = "corruptionLoot"
-local TIP_NAME = "ElvUI_Banbi_CorruptionLootTip"
-local CORRUPTION_PATTERN = "%+(%d+)%s*腐蚀"
 
 local CreateFrame = CreateFrame
-local GetItemInfo = GetItemInfo
-local GetLootRollItemInfo = GetLootRollItemInfo
-local GetLootRollItemLink = GetLootRollItemLink
 local GetLootSlotLink = GetLootSlotLink
 local GetNumLootItems = GetNumLootItems
 local LootSlot = LootSlot
 local LootSlotIsCoin = LootSlotIsCoin
-local LootSlotIsItem = LootSlotIsItem
-local RollOnLoot = RollOnLoot
-local ConfirmLootRoll = ConfirmLootRoll
 local ConfirmLootSlot = ConfirmLootSlot
 local StaticPopup_OnClick = StaticPopup_OnClick
+local SendChatMessage = SendChatMessage
 local format = string.format
-local gsub = string.gsub
-local match = string.match
-local tonumber = tonumber
-local pairs = pairs
-local pcall = pcall
-local wipe = wipe
 
-local SKIP_EQUIP = {
-    INVTYPE_BAG = true,
-    INVTYPE_QUIVER = true,
-    INVTYPE_AMMO = true,
-    INVTYPE_TABARD = true,
-}
+local AOELOOT_CMD = ".aoeloot on"
+local AOELOOT_DELAY = 2
 
 local active = false
 local eventFrame
-local scanTip
-local handledRolls = {}
-local pendingConfirmRollID
-local pendingConfirmRollType
-local pendingLootSlot
 local lootPass = 0
+local reportedSlots = {}
+local aoeLootToken = 0
+local aoeLootSent = false
 
 local function Cfg()
     return addon:GetFeatureConfig(KEY)
 end
 
-local PREFIX = "|cff1784d1腐蚀模式|r"
+local PREFIX = "|cff1784d1全拾取|r"
 
 local function Print(msg)
     local cfg = Cfg()
@@ -63,102 +44,9 @@ local function FarmModeOn()
     return cfg and cfg.farmMode and true or false
 end
 
-local function MinCorruption()
+local function AutoAoeLootOn()
     local cfg = Cfg()
-    local n = cfg and tonumber(cfg.minCorruption)
-    if not n or n < 1 then
-        return 1
-    end
-    return n
-end
-
-local function MeetsCorruptionThreshold(value)
-    return value and value >= MinCorruption()
-end
-
-local function StripColors(text)
-    if not text then
-        return ""
-    end
-    text = gsub(text, "|c%x%x%x%x%x%x%x%x", "")
-    text = gsub(text, "|r", "")
-    return text
-end
-
-local function EnsureScanTip()
-    if scanTip then
-        return scanTip
-    end
-    scanTip = CreateFrame("GameTooltip", TIP_NAME, UIParent, "GameTooltipTemplate")
-    scanTip:SetOwner(UIParent, "ANCHOR_NONE")
-    return scanTip
-end
-
-local function ScanTipCorruption()
-    local tip = EnsureScanTip()
-    local value
-    local num = tip:NumLines() or 0
-    for i = 2, num do
-        local line = _G[TIP_NAME .. "TextLeft" .. i]
-        local text = line and line:GetText()
-        if text and text ~= "" then
-            local n = match(StripColors(text), CORRUPTION_PATTERN)
-            if n then
-                value = tonumber(n)
-                break
-            end
-        end
-    end
-    tip:Hide()
-    return value
-end
-
-local function CorruptionFromLink(link)
-    if not link or link == "" then
-        return nil
-    end
-    local tip = EnsureScanTip()
-    tip:Hide()
-    tip:SetOwner(UIParent, "ANCHOR_NONE")
-    tip:ClearLines()
-    pcall(tip.SetHyperlink, tip, link)
-    return ScanTipCorruption()
-end
-
-local function CorruptionFromLootSlot(slot)
-    local tip = EnsureScanTip()
-    tip:Hide()
-    tip:SetOwner(UIParent, "ANCHOR_NONE")
-    tip:ClearLines()
-    if not pcall(tip.SetLootItem, tip, slot) then
-        tip:Hide()
-        return nil
-    end
-    return ScanTipCorruption()
-end
-
--- Returns: true / false / nil (unknown — do not auto-act)
-local function IsEquipmentLink(link)
-    if not link or link == "" then
-        return nil
-    end
-    local equipLoc = select(9, GetItemInfo(link))
-    if equipLoc == nil then
-        local tip = EnsureScanTip()
-        tip:Hide()
-        tip:SetOwner(UIParent, "ANCHOR_NONE")
-        tip:ClearLines()
-        pcall(tip.SetHyperlink, tip, link)
-        tip:Hide()
-        equipLoc = select(9, GetItemInfo(link))
-    end
-    if equipLoc == nil then
-        return nil
-    end
-    if equipLoc == "" or SKIP_EQUIP[equipLoc] then
-        return false
-    end
-    return true
+    return not cfg or cfg.autoAoeLoot ~= false
 end
 
 local function After(delay, fn)
@@ -176,132 +64,66 @@ local function After(delay, fn)
     end)
 end
 
-local function TryConfirmPopups()
-    if pendingConfirmRollID and ConfirmLootRoll then
-        ConfirmLootRoll(pendingConfirmRollID, pendingConfirmRollType or 1)
+local function SendAoeLootOn()
+    if not active or not AutoAoeLootOn() then
+        return
     end
-    if pendingLootSlot and ConfirmLootSlot then
-        ConfirmLootSlot(pendingLootSlot)
+    if not SendChatMessage then
+        return
     end
+    SendChatMessage(AOELOOT_CMD, "SAY")
+    aoeLootSent = true
+    Print(L["CorruptionLoot: aoeloot on"] or "已发送 .aoeloot on")
+end
 
+-- force=true：设置里刚打开开关时再发一次；默认每会话只发一次，避免进出副本刷屏。
+local function ScheduleAoeLootOn(force)
+    if not active or not AutoAoeLootOn() then
+        return
+    end
+    if aoeLootSent and not force then
+        return
+    end
+    aoeLootToken = aoeLootToken + 1
+    local token = aoeLootToken
+    After(AOELOOT_DELAY, function()
+        if token == aoeLootToken then
+            SendAoeLootOn()
+        end
+    end)
+end
+
+local function ClickLootBindPopups()
     for i = 1, 4 do
         local frame = _G["StaticPopup" .. i]
-        if frame and frame:IsShown() then
-            local which = frame.which
-            if which == "CONFIRM_LOOT_ROLL" or which == "CONFIRM_DISENCHANT_ROLL" then
-                if pendingConfirmRollID and (frame.data == pendingConfirmRollID or frame.data == nil) then
-                    if StaticPopup_OnClick then
-                        StaticPopup_OnClick(frame, 1)
-                    end
-                end
-            elseif which == "LOOT_BIND" then
-                if pendingLootSlot and (frame.data == pendingLootSlot or frame.data == nil) then
-                    if StaticPopup_OnClick then
-                        StaticPopup_OnClick(frame, 1)
-                    end
-                end
+        if frame and frame:IsShown() and frame.which == "LOOT_BIND" then
+            if StaticPopup_OnClick then
+                StaticPopup_OnClick(frame, 1)
             end
         end
     end
 end
 
-local function ScheduleConfirm()
-    After(0.05, TryConfirmPopups)
-    After(0.2, TryConfirmPopups)
-    After(0.5, function()
-        TryConfirmPopups()
-        pendingConfirmRollID = nil
-        pendingConfirmRollType = nil
-        pendingLootSlot = nil
-    end)
+local function ConfirmSlot(slot)
+    if slot and ConfirmLootSlot then
+        ConfirmLootSlot(slot)
+    end
+    ClickLootBindPopups()
 end
 
--- ElvUI keeps roll bars until CANCEL_LOOT_ROLL; after we already RollOnLoot the
--- buttons are dead and the bar can stick if CANCEL fired before the bar existed.
-local function DismissRollFrame(rollID)
-    if not rollID then
-        return
+local function SlotLabel(slot, link)
+    if link and link ~= "" then
+        return link
     end
-
-    local E = addon.GetE and addon:GetE()
-    local M = E and E.GetModule and E:GetModule("Misc", true)
-    if M and M.RollBars and M.ReleaseFrame then
-        for i = 1, #M.RollBars do
-            local frame = M.RollBars[i]
-            if frame and frame.rollID == rollID then
-                M:ReleaseFrame(frame)
-                break
-            end
-        end
+    if LootSlotIsCoin and LootSlotIsCoin(slot) then
+        return L["CorruptionLoot: coin"] or "金币"
     end
-
-    for i = 1, 4 do
-        local frame = _G["GroupLootFrame" .. i]
-        if frame and frame:IsShown() and frame.rollID == rollID then
-            frame.rollID = nil
-            frame:Hide()
-        end
-        local elv = _G["ElvUI_GroupLootFrame" .. i]
-        if elv and elv:IsShown() and elv.rollID == rollID and M and M.ReleaseFrame then
-            M:ReleaseFrame(elv)
-        end
-    end
+    return format("#%d", slot)
 end
 
-local function ScheduleDismiss(rollID)
-    DismissRollFrame(rollID)
-    After(0, function()
-        DismissRollFrame(rollID)
-    end)
-    After(0.15, function()
-        DismissRollFrame(rollID)
-    end)
-end
-
-local function HandleLootRoll(rollID)
-    if not active or not FarmModeOn() then
-        return
-    end
-    if handledRolls[rollID] then
-        return
-    end
-
-    local link = GetLootRollItemLink(rollID)
-    local isEquip = IsEquipmentLink(link)
-    if isEquip == nil then
-        return
-    end
-    if not isEquip then
-        return
-    end
-
-    local _, _, _, _, _, canNeed = GetLootRollItemInfo(rollID)
-    local corruption = CorruptionFromLink(link)
-    local want = MeetsCorruptionThreshold(corruption)
-
-    handledRolls[rollID] = true
-
-    if want then
-        if canNeed then
-            pendingConfirmRollID = rollID
-            pendingConfirmRollType = 1
-            RollOnLoot(rollID, 1)
-            ScheduleConfirm()
-            ScheduleDismiss(rollID)
-            Print(format(L["CorruptionLoot: need"] or "需求 %s", link or "?"))
-        else
-            RollOnLoot(rollID, 0)
-            ScheduleDismiss(rollID)
-            Print(format(L["CorruptionLoot: pass cannot need"] or "无法需求，放弃 %s", link or "?"))
-        end
-    else
-        RollOnLoot(rollID, 0)
-        ScheduleDismiss(rollID)
-        Print(format(L["CorruptionLoot: pass"] or "放弃普通装备 %s", link or "?"))
-    end
-end
-
-local function ProcessLootWindow()
+-- Loot every remaining slot. BoP items fire LOOT_BIND_CONFIRM and pause the rest;
+-- after auto-confirm we call this again to continue.
+local function ProcessLootWindow(chatReport)
     if not active or not FarmModeOn() then
         return
     end
@@ -314,65 +136,55 @@ local function ProcessLootWindow()
         return
     end
 
-    -- Collect first, then loot high→low so slot indices stay valid.
-    local toLoot = {}
-    for i = 1, n do
-        if LootSlotIsCoin and LootSlotIsCoin(i) then
-            -- leave for manual
-        elseif LootSlotIsItem and not LootSlotIsItem(i) then
-            -- leave for manual
-        else
+    for i = n, 1, -1 do
+        if chatReport and not reportedSlots[i] then
+            reportedSlots[i] = true
             local link = GetLootSlotLink and GetLootSlotLink(i)
-            local isEquip = IsEquipmentLink(link)
-            if isEquip == true then
-                local corruption = CorruptionFromLootSlot(i) or CorruptionFromLink(link)
-                if MeetsCorruptionThreshold(corruption) then
-                    toLoot[#toLoot + 1] = { slot = i, link = link }
-                end
-            end
+            Print(format(L["CorruptionLoot: loot"] or "拾取 %s", SlotLabel(i, link)))
         end
-    end
-
-    for j = #toLoot, 1, -1 do
-        local entry = toLoot[j]
-        pendingLootSlot = entry.slot
-        LootSlot(entry.slot)
-        ScheduleConfirm()
-        Print(format(L["CorruptionLoot: loot"] or "拾取 %s", entry.link or "?"))
+        LootSlot(i)
+        ConfirmSlot(i)
     end
 end
 
+local function ScheduleContinue()
+    After(0.05, function()
+        ClickLootBindPopups()
+        ProcessLootWindow(false)
+    end)
+    After(0.2, function()
+        ClickLootBindPopups()
+        ProcessLootWindow(false)
+    end)
+end
+
 local function OnEvent(_, event, arg1)
-    if event == "START_LOOT_ROLL" then
-        -- Let ElvUI create its bar first, then roll + dismiss so the UI does not stick.
-        local rollID = arg1
-        After(0, function()
-            HandleLootRoll(rollID)
-        end)
+    if event == "PLAYER_ENTERING_WORLD" then
+        ScheduleAoeLootOn()
         return
     end
-    if event == "CANCEL_LOOT_ROLL" then
-        if arg1 then
-            handledRolls[arg1] = nil
+    if event == "LOOT_BIND_CONFIRM" then
+        if not active or not FarmModeOn() then
+            return
         end
-        if pendingConfirmRollID == arg1 then
-            pendingConfirmRollID = nil
-            pendingConfirmRollType = nil
-        end
+        ConfirmSlot(arg1)
+        ScheduleContinue()
         return
     end
     if event == "LOOT_OPENED" then
         lootPass = lootPass + 1
+        reportedSlots = {}
         local pass = lootPass
         After(0, function()
             if pass == lootPass then
-                ProcessLootWindow()
+                ProcessLootWindow(true)
+                ScheduleContinue()
             end
         end)
         return
     end
     if event == "LOOT_CLOSED" then
-        pendingLootSlot = nil
+        reportedSlots = {}
         return
     end
 end
@@ -389,28 +201,17 @@ end
 local function OnEnable()
     active = true
     local f = EnsureFrame()
-    f:RegisterEvent("START_LOOT_ROLL")
-    f:RegisterEvent("CANCEL_LOOT_ROLL")
+    f:RegisterEvent("PLAYER_ENTERING_WORLD")
     f:RegisterEvent("LOOT_OPENED")
     f:RegisterEvent("LOOT_CLOSED")
-end
-
-local function WipeTable(t)
-    if wipe then
-        wipe(t)
-        return
-    end
-    for k in pairs(t) do
-        t[k] = nil
-    end
+    f:RegisterEvent("LOOT_BIND_CONFIRM")
+    ScheduleAoeLootOn()
 end
 
 local function OnDisable()
     active = false
-    pendingConfirmRollID = nil
-    pendingConfirmRollType = nil
-    pendingLootSlot = nil
-    WipeTable(handledRolls)
+    aoeLootToken = aoeLootToken + 1
+    reportedSlots = {}
     if eventFrame then
         eventFrame:UnregisterAllEvents()
     end
@@ -419,7 +220,7 @@ end
 function addon.ToggleCorruptionLootFarmMode()
     if not addon:IsFeatureEnabled(KEY) then
         print(PREFIX .. "：" .. (L["CorruptionLoot: enable feature first"]
-            or "请先在设置中启用「刷腐蚀拾取」。"))
+            or "请先在设置中启用「自动全拾取」。"))
         return false
     end
     local cfg = Cfg()
@@ -443,11 +244,11 @@ addon:RegisterFeature(KEY, {
     category = "equipment",
     default = false,
     label = function()
-        return L["Corruption Loot"] or "刷腐蚀拾取"
+        return L["Corruption Loot"] or "自动全拾取"
     end,
     desc = function()
         return L["Corruption Loot Desc"]
-            or "刷本时自动需求/拾取腐蚀装备，放弃普通装备；非装备留给手动。"
+            or "模式开启时自动拾取尸体上全部物品（含金币材料）；腐蚀装备由自动出售保留。"
     end,
     OnEnable = OnEnable,
     OnDisable = OnDisable,
@@ -455,12 +256,12 @@ addon:RegisterFeature(KEY, {
         C:AddDescription(
             section,
             L["Corruption Loot Help"]
-                or "开启功能后，用 /banbi ac 切换刷腐蚀模式。模式开：腐蚀装 Need/拾取，普通装 Pass/不捡；金币材料等不自动处理。尸体选择性拾取需关闭游戏自动拾取。"
+                or "启用后用 /banbi ac 开关。开：打开尸体即全捡。建议关闭游戏自动拾取以免冲突。"
         )
         C:AddToggle(section, {
-            label = L["Corruption farm mode"] or "刷腐蚀模式",
+            label = L["Corruption farm mode"] or "全拾取模式",
             desc = L["Corruption farm mode desc"]
-                or "与 /banbi ac 同步。开：自动处理腐蚀/普通装备掷骰与尸体拾取。",
+                or "与 /banbi ac 同步。开：自动拾取尸体全部物品。",
             getFunc = function()
                 local cfg = Cfg()
                 return cfg and cfg.farmMode and true or false
@@ -475,23 +276,20 @@ addon:RegisterFeature(KEY, {
                 return not addon:IsFeatureEnabled(KEY)
             end,
         })
-        C:AddSlider(section, {
-            label = L["Min corruption"] or "腐蚀阈值",
-            desc = L["Min corruption desc"]
-                or "腐蚀 ≥ 此值才自动需求/拾取；低于阈值的装备按普通装备放弃/不捡。",
-            min = 1,
-            max = 100,
-            step = 1,
+        C:AddToggle(section, {
+            label = L["CorruptionLoot auto aoeloot"] or "登录开启范围拾取",
+            desc = L["CorruptionLoot auto aoeloot desc"]
+                or "功能启用后，登录/重载约 2 秒自动发送 .aoeloot on。",
             getFunc = function()
-                return MinCorruption()
+                return AutoAoeLootOn()
             end,
             setFunc = function(val)
                 local cfg = Cfg()
                 if cfg then
-                    cfg.minCorruption = tonumber(val) or 1
-                    if cfg.minCorruption < 1 then
-                        cfg.minCorruption = 1
-                    end
+                    cfg.autoAoeLoot = val and true or false
+                end
+                if val then
+                    ScheduleAoeLootOn(true)
                 end
             end,
             disabled = function()
@@ -501,7 +299,7 @@ addon:RegisterFeature(KEY, {
         C:AddToggle(section, {
             label = L["Chat feedback"] or "聊天栏反馈",
             desc = L["CorruptionLoot chat feedback desc"]
-                or "需求、放弃、拾取与模式开关时在聊天栏提示。",
+                or "拾取与模式开关时在聊天栏提示。",
             getFunc = function()
                 local cfg = Cfg()
                 return not cfg or cfg.chatFeedback ~= false
