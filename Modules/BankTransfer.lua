@@ -1,5 +1,7 @@
--- Multi-item personal bank deposit / withdraw (manual; requires bank open).
--- Settings are per-character (char.bankTransfer).
+-- Personal bank deposit / withdraw by Shift + right-click on an item slot (manual; requires bank open).
+-- Shift + right-click a bag slot: deposit every slot of that item from bags into the personal bank.
+-- Shift + right-click a personal bank slot (main bank or bank bags): withdraw every slot of that item into bags.
+-- Settings are per-character (char.bankTransfer): interval, chat feedback.
 
 local addon = ElvUI_Banbi
 local L = addon.L
@@ -21,18 +23,12 @@ local GetItemInfo = GetItemInfo
 local InCombatLockdown = InCombatLockdown
 local UseContainerItem = UseContainerItem
 local format = string.format
-local gmatch = string.gmatch
-local gsub = string.gsub
 local match = string.match
 local tonumber = tonumber
 local tostring = tostring
 local type = type
-local unpack = unpack
 local tinsert = table.insert
 local tremove = table.remove
-local tconcat = table.concat
-local tsort = table.sort
-local pairs = pairs
 local next = next
 
 local BANK_CONTAINER = BANK_CONTAINER or -1
@@ -46,7 +42,6 @@ local queue = {}
 local mode -- "deposit" | "withdraw"
 local movedCount = 0
 local warnedCursor = false
-local bagButtonsAttached = false
 
 local function Print(msg)
     print("|cff1784d1Banbi|r " .. tostring(msg))
@@ -89,97 +84,14 @@ local function ParseItemID(text)
     return tonumber(id)
 end
 
-local function ParseItemIDsText(text)
-    local list = {}
-    text = tostring(text or "")
-    for id in gmatch(text, "|Hitem:(%d+)") do
-        id = tonumber(id)
-        if id and id > 0 then
-            list[id] = true
-        end
-    end
-    -- Strip colorized item links, then collect bare numeric IDs.
-    local plain = gsub(text, "|c%x+|H.-|h.-|h|r", " ")
-    plain = gsub(plain, "|H.-|h.-|h", " ")
-    plain = gsub(plain, "[,;%s]+", "\n")
-    for line in gmatch(plain .. "\n", "(.-)\n") do
-        local id = match(line, "^%s*(%d+)%s*$")
-        id = tonumber(id)
-        if id and id > 0 then
-            list[id] = true
-        end
-    end
-    return list
-end
-
-local function SortedItemIDs(itemSet)
-    local ids = {}
-    if type(itemSet) == "table" then
-        for id in pairs(itemSet) do
-            if tonumber(id) and tonumber(id) > 0 then
-                tinsert(ids, tonumber(id))
-            end
-        end
-    end
-    tsort(ids)
-    return ids
-end
-
-local function FormatItemIDsText(itemSet)
-    return tconcat(SortedItemIDs(itemSet), "\n")
-end
-
-local function EnsureItemIDs()
-    local cfg = Cfg()
-    if not cfg then
-        return {}
-    end
-
-    if type(cfg.itemIDsText) == "string" and cfg.itemIDsText ~= "" then
-        cfg.itemIDs = ParseItemIDsText(cfg.itemIDsText)
-        return cfg.itemIDs
-    end
-
-    -- Migrate legacy single itemID (ignore empty/0).
-    local legacy = tonumber(cfg.itemID)
-    if legacy and legacy > 0 then
-        cfg.itemIDs = { [legacy] = true }
-        cfg.itemIDsText = tostring(legacy)
-        cfg.itemID = 0
-        return cfg.itemIDs
-    end
-
-    if type(cfg.itemIDs) ~= "table" then
-        cfg.itemIDs = {}
-    end
-    cfg.itemIDsText = cfg.itemIDsText or ""
-    if cfg.itemIDsText == "" and next(cfg.itemIDs) then
-        cfg.itemIDsText = FormatItemIDsText(cfg.itemIDs)
-    elseif cfg.itemIDsText == "" then
-        cfg.itemIDs = {}
-    end
-    return cfg.itemIDs
-end
-
-local function ConfiguredItemIDs()
-    return EnsureItemIDs()
-end
+local transferItemID -- item ID of the slot that started the current transfer (for chat feedback)
 
 local function ItemLabel()
-    local ids = SortedItemIDs(ConfiguredItemIDs())
-    local n = #ids
-    if n == 0 then
+    if not transferItemID then
         return L["BankTransfer: unset item"] or "未设置物品"
     end
-    if n > 3 then
-        return format(L["BankTransfer: n items"] or "%d 种物品", n)
-    end
-    local names = {}
-    for i = 1, n do
-        local name = GetItemInfo(ids[i])
-        tinsert(names, name or tostring(ids[i]))
-    end
-    return tconcat(names, "/")
+    local name = GetItemInfo(transferItemID)
+    return name or tostring(transferItemID)
 end
 
 local function GetSlotItemID(bag, slot)
@@ -443,7 +355,11 @@ local function StopTransfer(silent)
     end
 end
 
-local function StartTransfer(transferMode)
+local function StartTransfer(transferMode, itemID)
+    itemID = tonumber(itemID)
+    if not itemID or itemID <= 0 then
+        return
+    end
     if not active then
         Print(L["BankTransfer: module off"] or "请先启用「银行存取」功能。")
         return
@@ -453,18 +369,15 @@ local function StartTransfer(transferMode)
         return
     end
     if not IsBankFrameOpen() then
-        Print(L["BankTransfer: need bank"] or "请先打开个人银行，再点存入/取出。")
+        Print(L["BankTransfer: need bank"] or "请先打开个人银行，再 Shift+右击物品存取。")
         return
     end
 
-    local itemSet = ConfiguredItemIDs()
-    if not next(itemSet) then
-        Print(L["BankTransfer: no item"] or "请先在设置中填写要存取的物品 ID（或粘贴物品链接）。")
-        return
-    end
+    local itemSet = { [itemID] = true }
 
     StopTransfer(true)
     mode = transferMode
+    transferItemID = itemID
     movedCount = 0
     warnedCursor = false
     BuildQueue(transferMode, itemSet)
@@ -489,12 +402,12 @@ local function StartTransfer(transferMode)
     StartTicker(true)
 end
 
-function addon.StartBankDeposit()
-    StartTransfer("deposit")
+function addon.StartBankDeposit(itemID)
+    StartTransfer("deposit", itemID)
 end
 
-function addon.StartBankWithdraw()
-    StartTransfer("withdraw")
+function addon.StartBankWithdraw(itemID)
+    StartTransfer("withdraw", itemID)
 end
 
 function addon.StopBankTransfer()
@@ -502,77 +415,167 @@ function addon.StopBankTransfer()
 end
 
 -- ---------------------------------------------------------------------------
--- ElvUI bag toolbar buttons
+-- Shift + right-click on bag / personal bank item slots
+--
+-- The 3.3.5 templates (ContainerFrameItemButtonTemplate, BankItemButtonGenericTemplate)
+-- use inline OnClick scripts that call the global handlers by name, e.g.
+--   if ( IsModifiedClick() ) then ContainerFrameItemButton_OnModifiedClick(self, button)
+--   else ContainerFrameItemButton_OnClick(self, button) end
+-- Shift makes IsModifiedClick() true, so Shift + right-click reaches the *ModifiedClick
+-- handler (chat link / split stack). Replacing the global with a wrapper lets us decide
+-- BEFORE the original runs, without touching ElvUI. Slots created later (bag swap, bank
+-- open, Layout) inherit the same template script, so no per-button scan is needed.
 -- ---------------------------------------------------------------------------
 
-local function BagTooltipShow(self)
-    local B = GetBagsModule()
-    if B and B.Tooltip_Show then
-        B.Tooltip_Show(self)
-        return
-    end
-    GameTooltip:SetOwner(self, "ANCHOR_LEFT", 0, 4)
-    GameTooltip:ClearLines()
-    if self.ttText then
-        GameTooltip:AddLine(self.ttText)
-    end
-    if self.ttText2 then
-        GameTooltip:AddLine(self.ttText2, 1, 1, 1, true)
-    end
-    GameTooltip:Show()
+local IsShiftKeyDown = IsShiftKeyDown
+local IsControlKeyDown = IsControlKeyDown
+local IsAltKeyDown = IsAltKeyDown
+
+local function IsPlayerBagID(bag)
+    return bag ~= nil and bag >= 0 and bag <= NUM_BAG_SLOTS
 end
 
-local function StyleElvBagButton(btn, texture)
-    local E = addon:GetE()
-    local border = (E and E.Border) or 1
-    local coords = (E and E.TexCoords) or { 0.08, 0.92, 0.08, 0.92 }
-    btn:Size(16 + border)
-    if btn.SetTemplate then
-        btn:SetTemplate()
+local function IsPersonalBankBagID(bag)
+    if bag == nil then
+        return false
     end
-    btn:SetNormalTexture(texture)
-    local nt = btn:GetNormalTexture()
-    if nt then
-        nt:SetTexCoord(unpack(coords))
-        if nt.SetInside then
-            nt:SetInside()
+    if bag == BANK_CONTAINER then
+        return true
+    end
+    return bag >= NUM_BAG_SLOTS + 1 and bag <= NUM_BAG_SLOTS + NUM_BANKBAGSLOTS
+end
+
+-- Returns bag, slot for an item slot button. bankMainTemplate = true when the click came
+-- through BankItemButtonGenericTemplate (Blizzard main bank slots; parent may be BankFrame).
+local function GetButtonBagSlot(button, bankMainTemplate)
+    if not button or button.isBag then
+        -- BankItemButtonBagTemplate bag icons (the bank bags themselves), not item slots.
+        return nil, nil
+    end
+    local bag = tonumber(button.bagID)
+    local slot = tonumber(button.slotID)
+    if bag == nil then
+        if bankMainTemplate then
+            bag = BANK_CONTAINER
+        else
+            local parent = button.GetParent and button:GetParent()
+            if parent and parent.GetID then
+                bag = tonumber(parent:GetID())
+            end
         end
     end
-    btn:SetPushedTexture(texture)
-    local pt = btn:GetPushedTexture()
-    if pt then
-        pt:SetTexCoord(unpack(coords))
-        if pt.SetInside then
-            pt:SetInside()
-        end
+    if slot == nil and button.GetID then
+        slot = tonumber(button:GetID())
     end
-    if btn.StyleButton then
-        btn:StyleButton(nil, true)
-    end
+    return bag, slot
 end
 
-local function RefreshBagButtonTooltips()
-    local B = GetBagsModule()
-    local f = B and B.BagFrame
-    if not f then
+-- Returns true if the click was consumed (original handler must be skipped).
+local function HandleShiftRightClick(button, mouseButton, bankMainTemplate)
+    if not active then
+        return false
+    end
+    if mouseButton ~= "RightButton" then
+        return false
+    end
+    if not IsShiftKeyDown or not IsShiftKeyDown() then
+        return false
+    end
+    if (IsControlKeyDown and IsControlKeyDown()) or (IsAltKeyDown and IsAltKeyDown()) then
+        return false
+    end
+
+    local bag, slot = GetButtonBagSlot(button, bankMainTemplate)
+    if not bag or not slot then
+        return false
+    end
+
+    local transferMode
+    if IsPersonalBankBagID(bag) then
+        transferMode = "withdraw"
+    elseif IsPlayerBagID(bag) then
+        transferMode = "deposit"
+    else
+        -- Keyring or anything else: leave alone.
+        return false
+    end
+
+    -- Personal bank closed (or only guild bank open): keep the original Shift+right-click.
+    if not IsBankFrameOpen() then
+        return false
+    end
+
+    local itemID = GetSlotItemID(bag, slot)
+    if not itemID then
+        return false
+    end
+
+    StartTransfer(transferMode, itemID)
+    return true
+end
+
+local slotClickHooksInstalled = false
+
+local function WrapGlobalClickHandler(name, bankMainTemplate)
+    local orig = _G[name]
+    if type(orig) ~= "function" then
+        return false
+    end
+    _G[name] = function(self, button, ...)
+        if HandleShiftRightClick(self, button, bankMainTemplate) then
+            return
+        end
+        return orig(self, button, ...)
+    end
+    return true
+end
+
+local function InstallSlotClickHooks()
+    if slotClickHooksInstalled then
         return
     end
-    local label = ItemLabel()
-    local btn = f.banbiBankTransferButton
-    if btn then
-        btn.ttText = L["Bag button: bank transfer"] or "银行存取"
-        btn.ttText2 = format(
-            L["Bag button: bank transfer tip"]
-                or "左键：将背包中的「%s」全部存入个人银行。右键：将银行中的「%s」全部取出到背包。需先打开银行。",
-            label,
-            label
-        )
+    local a = WrapGlobalClickHandler("ContainerFrameItemButton_OnModifiedClick", false)
+    local b = WrapGlobalClickHandler("ContainerFrameItemButton_OnClick", false)
+    local c = WrapGlobalClickHandler("BankFrameItemButtonGeneric_OnModifiedClick", true)
+    local d = WrapGlobalClickHandler("BankFrameItemButtonGeneric_OnClick", true)
+    slotClickHooksInstalled = a or b or c or d
+end
+
+-- ---------------------------------------------------------------------------
+-- Remove the old bag toolbar bank button(s) and re-anchor the search box
+-- ---------------------------------------------------------------------------
+
+local function RetireToolbarButton(btn)
+    if not btn then
+        return
+    end
+    btn:Hide()
+    if btn.ClearAllPoints then
+        btn:ClearAllPoints()
+    end
+    btn:SetScript("OnClick", nil)
+    btn:SetScript("OnEnter", nil)
+    btn:SetScript("OnLeave", nil)
+    if btn.EnableMouse then
+        btn:EnableMouse(false)
     end
 end
 
-local function LeftmostBanbiAnchor(f)
-    -- Prefer AutoVendor buttons so bank buttons sit further left.
-    return f.banbiChestButton or f.banbiSellZoneButton or f.vendorGraysButton or f.bagsButton
+-- Leftmost *shown* toolbar button to the right of the search box (other Banbi / ElvUI buttons).
+local function LeftmostRemainingToolbarButton(f)
+    local candidates = {
+        f.banbiChestButton,
+        f.banbiSellZoneButton,
+        f.vendorGraysButton,
+        f.bagsButton,
+    }
+    for i = 1, #candidates do
+        local btn = candidates[i]
+        if btn and btn.IsShown and btn:IsShown() then
+            return btn
+        end
+    end
+    return nil
 end
 
 local function UpdateSearchBox(f, leftmost)
@@ -590,110 +593,49 @@ local function UpdateSearchBox(f, leftmost)
     end
 end
 
-local function RetireLegacyBankButtons(f)
-    -- Older builds used separate deposit + withdraw buttons.
-    if f.banbiBankWithdrawButton then
-        f.banbiBankWithdrawButton:Hide()
-        f.banbiBankWithdrawButton:ClearAllPoints()
-        f.banbiBankWithdrawButton = nil
-    end
-    if f.banbiBankDepositButton then
-        if not f.banbiBankTransferButton then
-            f.banbiBankTransferButton = f.banbiBankDepositButton
-        else
-            f.banbiBankDepositButton:Hide()
-            f.banbiBankDepositButton:ClearAllPoints()
-        end
-        f.banbiBankDepositButton = nil
-    end
-end
-
-local function BindBankTransferButton(btn)
-    StyleElvBagButton(btn, "Interface\\Icons\\INV_Misc_Bag_10")
-    btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    btn:SetScript("OnEnter", function(self)
-        RefreshBagButtonTooltips()
-        BagTooltipShow(self)
-    end)
-    btn:SetScript("OnLeave", GameTooltip_Hide)
-    btn:SetScript("OnClick", function(_, button)
-        if button == "RightButton" then
-            StartTransfer("withdraw")
-        else
-            StartTransfer("deposit")
-        end
-    end)
-end
-
-local function AttachBagButtons()
-    local E = addon:GetE()
-    local B = GetBagsModule()
-    if not E or not B or not B.BagFrame or not B.BagFrame.holderFrame then
-        return false
-    end
-    local f = B.BagFrame
-    local anchor = LeftmostBanbiAnchor(f)
-    if not anchor then
-        return false
-    end
-
-    RetireLegacyBankButtons(f)
-
-    if f.banbiBankTransferButton then
-        BindBankTransferButton(f.banbiBankTransferButton)
-        f.banbiBankTransferButton:ClearAllPoints()
-        f.banbiBankTransferButton:Point("RIGHT", LeftmostBanbiAnchor(f), "LEFT", -5, 0)
-        UpdateSearchBox(f, f.banbiBankTransferButton)
-        RefreshBagButtonTooltips()
-        f.banbiBankTransferButton:Show()
-        bagButtonsAttached = true
-        return true
-    end
-
-    -- Order (right → left): … / AutoVendor buttons / bank transfer / search
-    local transferBtn = CreateFrame("Button", "ElvUI_Banbi_BagBankTransferButton", f.holderFrame)
-    BindBankTransferButton(transferBtn)
-    transferBtn:Point("RIGHT", anchor, "LEFT", -5, 0)
-    f.banbiBankTransferButton = transferBtn
-
-    UpdateSearchBox(f, transferBtn)
-    RefreshBagButtonTooltips()
-    bagButtonsAttached = true
-    return true
-end
-
-local function HideBagButtons()
+local function RemoveBankToolbarButtons()
     local B = GetBagsModule()
     local f = B and B.BagFrame
     if not f then
-        return
+        return false
     end
-    if f.banbiBankTransferButton then
-        f.banbiBankTransferButton:Hide()
+    local retired = {}
+    local function Retire(btn)
+        if btn then
+            retired[btn] = true
+            RetireToolbarButton(btn)
+        end
     end
-    if f.banbiBankDepositButton then
-        f.banbiBankDepositButton:Hide()
+    Retire(f.banbiBankTransferButton)
+    Retire(f.banbiBankDepositButton)
+    Retire(f.banbiBankWithdrawButton)
+    Retire(_G.ElvUI_Banbi_BagBankTransferButton)
+    Retire(_G.ElvUI_Banbi_BagBankDepositButton)
+    Retire(_G.ElvUI_Banbi_BagBankWithdrawButton)
+    f.banbiBankTransferButton = nil
+    f.banbiBankDepositButton = nil
+    f.banbiBankWithdrawButton = nil
+
+    -- If the search box is anchored to a removed bank button, anchor it to what is left.
+    if f.editBox and f.editBox.GetNumPoints and next(retired) then
+        for i = 1, f.editBox:GetNumPoints() do
+            local _, relativeTo = f.editBox:GetPoint(i)
+            if relativeTo and retired[relativeTo] then
+                UpdateSearchBox(f, LeftmostRemainingToolbarButton(f))
+                break
+            end
+        end
     end
-    if f.banbiBankWithdrawButton then
-        f.banbiBankWithdrawButton:Hide()
-    end
+    return true
 end
 
-local function EnsureBagButtons()
-    if AttachBagButtons() then
+local function EnsureToolbarCleanup()
+    if RemoveBankToolbarButtons() then
         return
     end
     if addon.core and addon.core.ScheduleTimer then
-        addon.core:ScheduleTimer(function()
-            if active then
-                AttachBagButtons()
-            end
-        end, 1)
-        addon.core:ScheduleTimer(function()
-            if active then
-                AttachBagButtons()
-            end
-        end, 3)
+        addon.core:ScheduleTimer(RemoveBankToolbarButtons, 1)
+        addon.core:ScheduleTimer(RemoveBankToolbarButtons, 3)
     end
 end
 
@@ -707,11 +649,6 @@ end
 
 local bankHooksInstalled = false
 
-local function OnBankOpened()
-    AttachBagButtons()
-    RefreshBagButtonTooltips()
-end
-
 local function InstallBankHooks()
     if bankHooksInstalled then
         return
@@ -720,14 +657,7 @@ local function InstallBankHooks()
     if not B then
         return
     end
-    -- Cover command/NPC paths that show ElvUI bank without relying only on events.
-    if B.OpenBank then
-        hooksecurefunc(B, "OpenBank", function()
-            if active then
-                OnBankOpened()
-            end
-        end)
-    end
+    -- Cover command/NPC paths that close the ElvUI bank without relying only on events.
     if B.CloseBank then
         hooksecurefunc(B, "CloseBank", function()
             if active then
@@ -744,9 +674,7 @@ local function EnsureFrame()
     end
     eventFrame = CreateFrame("Frame", "ElvUI_Banbi_BankTransfer")
     eventFrame:SetScript("OnEvent", function(_, event)
-        if event == "BANKFRAME_OPENED" then
-            OnBankOpened()
-        elseif event == "BANKFRAME_CLOSED" then
+        if event == "BANKFRAME_CLOSED" then
             OnBankClosed()
         end
     end)
@@ -756,16 +684,16 @@ end
 local function OnEnable()
     active = true
     EnsureFrame()
-    eventFrame:RegisterEvent("BANKFRAME_OPENED")
     eventFrame:RegisterEvent("BANKFRAME_CLOSED")
     InstallBankHooks()
-    EnsureBagButtons()
+    InstallSlotClickHooks()
+    EnsureToolbarCleanup()
     if addon.core and addon.core.ScheduleTimer then
-        -- Bags module may initialize after us; retry hook + button attach.
+        -- Bags module may initialize after us; retry cleanup.
         addon.core:ScheduleTimer(function()
             if active then
                 InstallBankHooks()
-                AttachBagButtons()
+                RemoveBankToolbarButtons()
             end
         end, 1)
     end
@@ -774,9 +702,8 @@ end
 local function OnDisable()
     active = false
     StopTransfer(true)
-    HideBagButtons()
+    -- Slot click wrappers stay installed but pass through while active == false.
     if eventFrame then
-        eventFrame:UnregisterEvent("BANKFRAME_OPENED")
         eventFrame:UnregisterEvent("BANKFRAME_CLOSED")
     end
 end
@@ -789,33 +716,14 @@ addon:RegisterFeature(KEY, {
     end,
     desc = function()
         return L["Bank Transfer Desc"]
-            or "打开个人银行后，一键将配置的物品全部存入或取出。支持多个 ID。不自动执行。"
+            or "打开个人银行后，按住 Shift 右击背包物品：把背包中该物品全部存入个人银行；按住 Shift 右击银行（含银行背包）物品：把银行中该物品全部取出到背包。不自动执行。"
     end,
     OnEnable = OnEnable,
     OnDisable = OnDisable,
     BuildOptions = function(section, C)
         C:AddDescription(section, L["Bank Transfer: header"] or "|cff1784d1银行存取（按角色）|r")
-        C:AddEditBox(section, {
-            label = L["Bank item ID"] or "存取物品 ID",
-            desc = L["Bank item ID desc"]
-                or "可填多个：每行一个，或用逗号/空格分隔；也可粘贴物品链接。清空则不处理任何物品。",
-            multiline = 4,
-            getFunc = function()
-                EnsureItemIDs()
-                local cfg = Cfg()
-                return (cfg and cfg.itemIDsText) or ""
-            end,
-            setFunc = function(val)
-                local cfg = Cfg()
-                if not cfg then
-                    return
-                end
-                cfg.itemIDsText = tostring(val or "")
-                cfg.itemIDs = ParseItemIDsText(cfg.itemIDsText)
-                cfg.itemID = 0
-                RefreshBagButtonTooltips()
-            end,
-        })
+        C:AddDescription(section, L["Bank Transfer: usage"]
+            or "打开个人银行后：按住 Shift 右击背包里的物品 = 批量存入该物品；按住 Shift 右击银行或银行背包里的物品 = 批量取出该物品。无需填写物品 ID。")
         C:AddSlider(section, {
             label = L["Bank transfer interval"] or "存取间隔",
             desc = L["Bank transfer interval desc"] or "每格转移之间的间隔（秒）。",
