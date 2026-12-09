@@ -421,10 +421,12 @@ end
 -- use inline OnClick scripts that call the global handlers by name, e.g.
 --   if ( IsModifiedClick() ) then ContainerFrameItemButton_OnModifiedClick(self, button)
 --   else ContainerFrameItemButton_OnClick(self, button) end
--- Shift makes IsModifiedClick() true, so Shift + right-click reaches the *ModifiedClick
--- handler (chat link / split stack). Replacing the global with a wrapper lets us decide
--- BEFORE the original runs, without touching ElvUI. Slots created later (bag swap, bank
--- open, Layout) inherit the same template script, so no per-button scan is needed.
+-- Shift makes IsModifiedClick() true, so Shift + right-click reaches *ModifiedClick only.
+--
+-- IMPORTANT: wrap ONLY the *OnModifiedClick globals. Replacing *OnClick taints the
+-- click execution path; many 3.3.5 clients then silently block UseContainerItem inside
+-- the original handler, so plain right-click (potions, hearthstone, etc.) stops working
+-- with no chat error. Slots created later still call these globals by name.
 -- ---------------------------------------------------------------------------
 
 local IsShiftKeyDown = IsShiftKeyDown
@@ -534,11 +536,10 @@ local function InstallSlotClickHooks()
     if slotClickHooksInstalled then
         return
     end
+    -- Do not wrap *OnClick — that breaks plain right-click UseContainerItem (see comment above).
     local a = WrapGlobalClickHandler("ContainerFrameItemButton_OnModifiedClick", false)
-    local b = WrapGlobalClickHandler("ContainerFrameItemButton_OnClick", false)
-    local c = WrapGlobalClickHandler("BankFrameItemButtonGeneric_OnModifiedClick", true)
-    local d = WrapGlobalClickHandler("BankFrameItemButtonGeneric_OnClick", true)
-    slotClickHooksInstalled = a or b or c or d
+    local b = WrapGlobalClickHandler("BankFrameItemButtonGeneric_OnModifiedClick", true)
+    slotClickHooksInstalled = a or b
 end
 
 -- ---------------------------------------------------------------------------
