@@ -17,7 +17,7 @@ local wipe = wipe
 
 local AOELOOT_CMD = ".aoeloot on"
 local AOELOOT_DELAY = 2
-local DEFAULT_LOOT_INTERVAL = 0.3
+local DEFAULT_LOOT_INTERVAL = 0.2
 local MIN_LOOT_INTERVAL = 0.1
 local MAX_LOOT_INTERVAL = 1.0
 

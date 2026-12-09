@@ -263,7 +263,7 @@ addon.defaults = {
                 farmMode = false,
                 chatFeedback = true,
                 autoAoeLoot = true, -- login: SendChatMessage(".aoeloot on")
-                lootInterval = 0.3, -- seconds between LootSlot calls
+                lootInterval = 0.2, -- seconds between LootSlot calls
                 minCorruption = 1, -- unused; kept for old profiles
             },
             friendSync = {
