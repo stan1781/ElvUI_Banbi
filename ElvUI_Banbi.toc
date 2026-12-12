@@ -49,6 +49,7 @@ Modules\Inspect\InspectGemEnchant.lua
 Modules\Inspect\InspectPanel.lua
 Modules\RuneBar.lua
 Modules\EquipmentHelper.lua
+Modules\ShirtArtifact.lua
 Modules\BagCorruption.lua
 Modules\CorruptionLoot.lua
 Modules\AstralEnhance.lua

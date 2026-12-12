@@ -395,10 +395,19 @@ function addon.core:OnInitialize()
     self:RegisterChatCommand("banbi", function(input)
         input = type(input) == "string" and input:match("^%s*(.-)%s*$") or ""
         if input ~= "" then
-            input = input:lower()
-            if input == "ac" then
+            local cmd, rest = input:match("^(%S+)%s*(.-)$")
+            cmd = cmd and cmd:lower() or ""
+            rest = rest or ""
+            if cmd == "ac" then
                 if addon.ToggleCorruptionLootFarmMode then
                     addon.ToggleCorruptionLootFarmMode()
+                end
+                return
+            end
+            -- /banbi shirt → 转发到 /shirt（兼容旧命令）
+            if cmd == "shirt" then
+                if addon.ShirtArtifact_HandleSlash then
+                    addon.ShirtArtifact_HandleSlash(rest)
                 end
                 return
             end

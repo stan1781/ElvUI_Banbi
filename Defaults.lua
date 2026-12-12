@@ -254,6 +254,9 @@ addon.defaults = {
                 posY = -180,
                 scale = 1,
             },
+            shirtArtifact = {
+                enabled = false,
+            },
             bagCorruption = {
                 enabled = true,
                 fontSize = 0, -- 0 = follow ElvUI bags itemLevel font size
@@ -338,6 +341,7 @@ addon.defaults = {
         migrated = {},
         runeActionBar = { chars = {} },
         equipment = { chars = {} },
+        shirtArtifact = { chars = {} },
         friendSync = {
             friendsByFaction = { Alliance = {}, Horde = {} },
             removedByFaction = { Alliance = {}, Horde = {} },
