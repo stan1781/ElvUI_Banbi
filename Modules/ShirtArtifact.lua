@@ -1028,11 +1028,11 @@ ProcessGossip = function()
             charDB.presets[tg] = NormalizePreset(preset)
             MarkApplied(tg, charDB.presets[tg])
             busy = false
-            local groupLabel = (tg == 1)
-                and (L["Shirt: primary"] or "主")
-                or (L["Shirt: secondary"] or "副")
             StopRun(
-                format(L["Shirt: saved preset"] or "已保存当前加点到%s天赋方案", groupLabel),
+                format(
+                    L["Shirt: saved preset"] or "已保存当前加点到当前天赋方案（%s）",
+                    tg == 1 and (L["Shirt: primary"] or "主") or (L["Shirt: secondary"] or "副")
+                ),
                 true
             )
             return
@@ -1324,12 +1324,8 @@ local function ApplyNow()
     return StartRun("apply")
 end
 
-local function SaveCurrentToGroup(tg)
-    tg = tg or ActiveTalentGroup()
-    if tg ~= 1 and tg ~= 2 then
-        tg = 1
-    end
-    return StartRun("scan", tg)
+local function SaveCurrentToActive()
+    return StartRun("scan", ActiveTalentGroup())
 end
 
 -- ---------------------------------------------------------------------------
@@ -1398,10 +1394,8 @@ local function HandleShirtSlash(input)
         Print(L["Shirt: enable first"] or "请先在选项中启用「衬衣神器加点」")
         return
     end
-    if sub == "save1" or sub == "saveprimary" then
-        SaveCurrentToGroup(1)
-    elseif sub == "save2" or sub == "savesecondary" then
-        SaveCurrentToGroup(2)
+    if sub == "save" then
+        SaveCurrentToActive()
     elseif sub == "stop" then
         if running then
             StopRun(L["Shirt: stopped"] or "已停止衬衣加点")
@@ -1411,7 +1405,7 @@ local function HandleShirtSlash(input)
     elseif sub == "where" or sub == "find" then
         Print(DescribeHeartEquip())
     elseif sub == "help" then
-        Print(L["Shirt: slash help"] or "用法：/shirt | save1 | save2 | stop | where")
+        Print(L["Shirt: slash help"] or "用法：/shirt | save | stop | where")
     else
         ApplyNow()
     end
@@ -1450,7 +1444,7 @@ end
 
 -- Public for slash / other modules
 addon.ShirtArtifact_Apply = ApplyNow
-addon.ShirtArtifact_Save = SaveCurrentToGroup
+addon.ShirtArtifact_Save = SaveCurrentToActive
 addon.ShirtArtifact_Describe = DescribeHeartEquip
 addon.ShirtArtifact_HandleSlash = HandleShirtSlash
 addon.ShirtArtifact_Stop = function()
@@ -1479,7 +1473,7 @@ addon:RegisterFeature(KEY, {
     OnDisable = OnDisable,
     BuildOptions = function(_, C)
         C:AddDescription(_, L["Shirt Artifact Help"]
-            or "先编辑或「保存当前加点」到主/副天赋方案，再启用自动或点「立即应用」。需穿戴可打开「艾泽拉斯之心」的衬衣。命令：/shirt")
+            or "切换到目标天赋 → 手动加好点或调滑条 →「保存到当前天赋」。换天赋后可自动按该方案重分配。命令：/shirt | save")
 
         C:AddToggle(_, {
             label = L["Shirt: auto on talent"] or "换天赋自动重分配",
@@ -1494,7 +1488,7 @@ addon:RegisterFeature(KEY, {
         })
 
         C:AddDescription(_, L["Shirt: edit preset header"]
-            or "编辑方案（当前激活天赋组）：")
+            or "编辑方案（写入当前激活的天赋）：")
 
         local function AttrSlider(attrName)
             C:AddSlider(_, {
@@ -1512,7 +1506,6 @@ addon:RegisterFeature(KEY, {
                     local charDB = GetCharDB()
                     charDB.presets[tg] = charDB.presets[tg] or EmptyPreset()
                     charDB.presets[tg][attrName] = math.floor(tonumber(val) or 0)
-                    -- Invalidate applied cache so next switch/apply runs
                     if charDB.lastAppliedGroup == tg then
                         charDB.lastAppliedHash = nil
                     end
@@ -1525,18 +1518,10 @@ addon:RegisterFeature(KEY, {
         end
 
         C:AddButton(_, {
-            label = L["Shirt: save to primary"] or "保存当前加点 → 主天赋",
-            desc = L["Shirt: save desc"] or "打开衬衣对话，读取属性列表写入主天赋方案。",
-            callback = function()
-                SaveCurrentToGroup(1)
-            end,
-        })
-        C:AddButton(_, {
-            label = L["Shirt: save to secondary"] or "保存当前加点 → 副天赋",
-            desc = L["Shirt: save desc"] or "打开衬衣对话，读取属性列表写入副天赋方案。",
-            callback = function()
-                SaveCurrentToGroup(2)
-            end,
+            label = L["Shirt: save current"] or "保存到当前天赋",
+            desc = L["Shirt: save desc"]
+                or "读取衬衣当前加点，写入你现在激活的那一套天赋方案。换天赋后再保存即可写入另一套。",
+            callback = SaveCurrentToActive,
         })
         C:AddButton(_, {
             label = L["Shirt: apply now"] or "立即按当前天赋方案应用",
