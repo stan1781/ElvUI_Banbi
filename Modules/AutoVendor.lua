@@ -10,6 +10,8 @@ local TIP_NAME = "ElvUI_Banbi_AutoVendorTip"
 local CORRUPTION_PATTERN = "%+(%d+)%s*腐蚀"
 local DESTROY_POPUP_TIMEOUT = 3.0
 local LOCK_RETRY_MAX = 25
+local CHEST_FAIL_RETRY_MAX = 8
+local CHEST_RESCAN_MAX = 3
 local DEFAULT_CHEST_ID = 64827
 -- Never sell or destroy items at or above this item level.
 local MIN_SKIP_ITEM_LEVEL = 284
@@ -77,6 +79,7 @@ local warnedCursor = false
 local chestQueue = {}
 local chestTicker
 local chestOpened = 0
+local chestRescansLeft = 0
 
 -- Per-character vendor settings (AceDB char.autoVendor).
 local function Cfg()
@@ -103,6 +106,10 @@ local function ChestCfg()
     end
     if cfg.itemID == nil then
         cfg.itemID = DEFAULT_CHEST_ID
+    end
+    -- Old default 0.4 felt slow once opens wait on cast/loot.
+    if cfg.interval == nil or tonumber(cfg.interval) == 0.4 then
+        cfg.interval = 0.15
     end
     return cfg
 end
@@ -1066,7 +1073,18 @@ local function StopChestTicker()
 end
 
 local function ChestInterval()
-    return 0.4
+    local cfg = ChestCfg()
+    local n = cfg and tonumber(cfg.interval)
+    if n and n > 0 then
+        if n < 0.1 then
+            return 0.1
+        end
+        if n > 2 then
+            return 2
+        end
+        return n
+    end
+    return 0.15
 end
 
 local function IsMerchantFrameOpen()
@@ -1075,6 +1093,26 @@ end
 
 local function IsMerchantSessionOpen()
     return merchantOpen or IsMerchantFrameOpen()
+end
+
+local function IsLootWindowOpen()
+    if GetNumLootItems and (GetNumLootItems() or 0) > 0 then
+        return true
+    end
+    if LootFrame and LootFrame.IsShown and LootFrame:IsShown() then
+        return true
+    end
+    return false
+end
+
+local function IsPlayerBusyOpening()
+    if UnitCastingInfo and UnitCastingInfo("player") then
+        return true
+    end
+    if UnitChannelInfo and UnitChannelInfo("player") then
+        return true
+    end
+    return IsLootWindowOpen()
 end
 
 -- UseContainerItem sells when a merchant session is open. Open chests by use-item instead.
@@ -1100,6 +1138,7 @@ local function UseChestSlot(bag, slot)
 end
 
 local ProcessChestQueueHead
+local BuildChestQueue
 
 local function EnsureChestTicker()
     if chestTicker then
@@ -1122,6 +1161,7 @@ end
 local function FinishChestOpen()
     StopChestTicker()
     ClearChestQueue()
+    chestRescansLeft = 0
     if ChestChatEnabled() then
         if chestOpened > 0 then
             Print(format(L["AutoVendor: chests opened"] or "已打开宝箱 %d 个。可打开商人进行自动清理。", chestOpened))
@@ -1131,6 +1171,7 @@ local function FinishChestOpen()
     end
 end
 
+-- Confirm opens via item count; keep stacked slots queued until empty.
 ProcessChestQueueHead = function()
     if InCombatLockdown and InCombatLockdown() then
         if ChestChatEnabled() then
@@ -1147,31 +1188,92 @@ ProcessChestQueueHead = function()
         FinishChestOpen()
         return
     end
+    if IsPlayerBusyOpening() then
+        return
+    end
 
     while #chestQueue > 0 do
-        local entry = tremove(chestQueue, 1)
+        local entry = chestQueue[1]
         local id = GetSlotItemID(entry.bag, entry.slot)
-        if id and id == entry.id then
+
+        if entry.awaiting then
+            local countNow = GetItemCount(entry.id) or 0
+            local before = entry.countBefore or 0
+            if countNow < before then
+                chestOpened = chestOpened + 1
+                entry.awaiting = nil
+                entry.countBefore = nil
+                entry.lockRetries = 0
+                entry.failRetries = 0
+                id = GetSlotItemID(entry.bag, entry.slot)
+                if not (id and id == entry.id) then
+                    tremove(chestQueue, 1)
+                end
+                -- Confirmed: immediately try next (cast/loot gate paces real opens).
+            else
+                local locked = select(3, GetContainerItemInfo(entry.bag, entry.slot))
+                if locked or IsPlayerBusyOpening() then
+                    entry.lockRetries = (entry.lockRetries or 0) + 1
+                    if entry.lockRetries <= LOCK_RETRY_MAX then
+                        return
+                    end
+                    -- Lock stuck too long: treat as failed attempt and retry use.
+                end
+
+                entry.awaiting = nil
+                entry.countBefore = nil
+                entry.failRetries = (entry.failRetries or 0) + 1
+                if entry.failRetries > CHEST_FAIL_RETRY_MAX then
+                    tremove(chestQueue, 1)
+                end
+                return
+            end
+        end
+
+        entry = chestQueue[1]
+        if not entry then
+            break
+        end
+        id = GetSlotItemID(entry.bag, entry.slot)
+
+        if entry.awaiting then
+            -- Still waiting on a use fired earlier this tick.
+            return
+        end
+
+        if not (id and id == entry.id) then
+            tremove(chestQueue, 1)
+        else
             local locked = select(3, GetContainerItemInfo(entry.bag, entry.slot))
             if locked then
                 entry.lockRetries = (entry.lockRetries or 0) + 1
                 if entry.lockRetries <= LOCK_RETRY_MAX then
-                    tinsert(chestQueue, 1, entry)
+                    return
                 end
+                tremove(chestQueue, 1)
+            else
+                entry.countBefore = GetItemCount(entry.id) or 0
+                UseChestSlot(entry.bag, entry.slot)
+                entry.awaiting = true
+                entry.lockRetries = 0
                 return
             end
-            UseChestSlot(entry.bag, entry.slot)
-            chestOpened = chestOpened + 1
-            if #chestQueue > 0 then
-                return
-            end
+        end
+    end
+
+    -- Queue drained: rescan for leftovers (failed uses, stacks, previously locked).
+    if chestRescansLeft > 0 then
+        chestRescansLeft = chestRescansLeft - 1
+        BuildChestQueue()
+        if #chestQueue > 0 then
+            return
         end
     end
 
     FinishChestOpen()
 end
 
-local function BuildChestQueue()
+BuildChestQueue = function()
     ClearChestQueue()
     local cfg = ChestCfg()
     local itemID = tonumber(cfg and cfg.itemID) or DEFAULT_CHEST_ID
@@ -1184,13 +1286,15 @@ local function BuildChestQueue()
     ForEachBagSlot(function(bag, slot)
         local id = GetSlotItemID(bag, slot)
         if id == itemID then
-            local texture, _, locked = GetContainerItemInfo(bag, slot)
-            if texture and not locked then
+            local texture = GetContainerItemInfo(bag, slot)
+            -- Include locked slots; ProcessChestQueueHead waits/retries them.
+            if texture then
                 tinsert(chestQueue, {
                     bag = bag,
                     slot = slot,
                     id = itemID,
                     lockRetries = 0,
+                    failRetries = 0,
                 })
             end
         end
@@ -1200,6 +1304,7 @@ end
 local function StopChestOpen(silent)
     StopChestTicker()
     ClearChestQueue()
+    chestRescansLeft = 0
     if not silent and ChestChatEnabled() then
         Print(L["AutoVendor: chest stopped"] or "已停止开箱。")
     end
@@ -1217,6 +1322,7 @@ local function StartChestOpen()
 
     StopChestOpen(true)
     chestOpened = 0
+    chestRescansLeft = CHEST_RESCAN_MAX
     BuildChestQueue()
     if #chestQueue == 0 then
         FinishChestOpen()
@@ -1227,10 +1333,11 @@ local function StartChestOpen()
         local cfg = ChestCfg()
         local id = tonumber(cfg and cfg.itemID) or DEFAULT_CHEST_ID
         local name = GetItemInfo(id)
+        local total = GetItemCount(id) or #chestQueue
         Print(format(
             L["AutoVendor: chest starting"] or "开始打开宝箱（%s）×%d…",
             name or tostring(id),
-            #chestQueue
+            total
         ))
     end
 

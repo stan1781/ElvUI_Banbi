@@ -363,7 +363,7 @@ addon.defaults = {
         -- Shared across characters: open legendary chests (auto-loot is game-side).
         chestOpen = {
             itemID = 64827, -- 艾泽拉斯传奇宝箱
-            interval = 0.4,
+            interval = 0.15, -- poll; actual pace waits on cast/loot
             scanOrder = "asc",
             scanSlotLimit = 0, -- 0 = all bags
             chatFeedback = true,
