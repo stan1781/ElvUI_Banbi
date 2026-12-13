@@ -6,6 +6,10 @@ local L = addon.L
 local KEY = "corruptionLoot"
 
 local CreateFrame = CreateFrame
+local CloseLoot = CloseLoot
+local GetItemCount = GetItemCount
+local GetLootSlotInfo = GetLootSlotInfo
+local GetLootSlotLink = GetLootSlotLink
 local GetNumLootItems = GetNumLootItems
 local LootSlot = LootSlot
 local ConfirmLootSlot = ConfirmLootSlot
@@ -20,6 +24,12 @@ local AOELOOT_DELAY = 2
 local DEFAULT_LOOT_INTERVAL = 0.2
 local MIN_LOOT_INTERVAL = 0.1
 local MAX_LOOT_INTERVAL = 1.0
+
+-- ICC Shadowmourne quest bloods: LootSlot on an unlootable copy can abort the whole corpse.
+local SKIP_IF_OWNED = {
+    [50226] = true, -- Festergut's Acidic Blood
+    [50231] = true, -- Rotface's Acidic Blood
+}
 
 local active = false
 local eventFrame
@@ -139,16 +149,81 @@ local function ConfirmSlot(slot)
     ClickLootBindPopups()
 end
 
+local function ParseLootItemID(slot)
+    if not GetLootSlotLink then
+        return nil
+    end
+    local link = GetLootSlotLink(slot)
+    if not link then
+        return nil
+    end
+    return tonumber(link:match("item:(%d+)"))
+end
+
+-- Skip locked / inactive-quest slots so one bad blood item cannot abort the corpse.
+local function ShouldSkipSlot(slot)
+    if not GetLootSlotInfo then
+        return false
+    end
+    local texture, _, _, _, locked, _, questId, isActive = GetLootSlotInfo(slot)
+    if not texture then
+        return true
+    end
+    if locked then
+        return true
+    end
+    if questId and not isActive then
+        return true
+    end
+    local id = ParseLootItemID(slot)
+    if id and SKIP_IF_OWNED[id] then
+        -- Already have a copy, or quest not active: LootSlot here can close the window.
+        if GetItemCount and (GetItemCount(id) or 0) > 0 then
+            return true
+        end
+        if not isActive then
+            return true
+        end
+    end
+    return false
+end
+
+local function CloseLootIfNothingLootable()
+    local n = GetNumLootItems and (GetNumLootItems() or 0) or 0
+    if n <= 0 then
+        return
+    end
+    for i = 1, n do
+        if not ShouldSkipSlot(i) then
+            return
+        end
+    end
+    if CloseLoot then
+        CloseLoot()
+    end
+end
+
 local function ProcessNextLoot()
     if not active or not FarmModeOn() then
         StopLootQueue()
         return
     end
     if #lootQueue == 0 then
+        CloseLootIfNothingLootable()
         return
     end
 
     local slot = tremove(lootQueue, 1)
+    if ShouldSkipSlot(slot) then
+        local token = lootToken
+        After(0, function()
+            if token == lootToken then
+                ProcessNextLoot()
+            end
+        end)
+        return
+    end
+
     LootSlot(slot)
     ConfirmSlot(slot)
 
@@ -181,8 +256,25 @@ local function StartLootQueue()
     end
 
     StopLootQueue()
+    -- Prefer non-quest slots first; lootable quest bloods last so a fail cannot strand gear.
+    local deferred = {}
     for i = n, 1, -1 do
-        lootQueue[#lootQueue + 1] = i
+        if not ShouldSkipSlot(i) then
+            local _, _, _, _, _, isQuestItem, questId = GetLootSlotInfo(i)
+            if isQuestItem or questId then
+                deferred[#deferred + 1] = i
+            else
+                lootQueue[#lootQueue + 1] = i
+            end
+        end
+    end
+    for i = 1, #deferred do
+        lootQueue[#lootQueue + 1] = deferred[i]
+    end
+
+    if #lootQueue == 0 then
+        CloseLootIfNothingLootable()
+        return
     end
     ProcessNextLoot()
 end
