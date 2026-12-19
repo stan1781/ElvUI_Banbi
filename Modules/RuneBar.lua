@@ -1,5 +1,6 @@
--- ElvUI_Banbi — Rune action bar restore (ported from ElvUI_bbTools RuneActionBar).
--- 私服符文装备技能脱装后会被清出动作条；穿回后自动填回原格子。
+-- ElvUI_Banbi — Rune spell popup (WotLK 3.3.5a / Interface 30300).
+-- 换装、在装备上镶嵌/切换符文、或聊天提示学会新技能时，弹出可拖图标。
+-- 左键拖到动作条，右键关闭。不再记住动作条格子，也不再自动 PlaceAction 回填。
 
 local ADDON_NAME, addon = ...
 local L = addon.L
@@ -10,102 +11,55 @@ local enabled = false
 local initialized = false
 local eventFrame
 local tip
+local popup
+local buttons = {}
 local debugMode = false
 local slashRegistered = false
 
 local NUM_ACTION_SLOTS = 120
--- 换装/换天赋会连发大量事件：先合并，稳定后再一次性回填所有空孔
-local RESTORE_DEBOUNCE = 0.4
-local RESTORE_RETRY_INTERVAL = 0.5
-local RESTORE_WATCH_SECONDS = 3
-
-local memory = {} -- [slot] = { type=, name=, pickup=, texture= }
-local pending = {} -- [slot] = info  -- 仅「原先有记忆、当前空」的孔
-local needRestoreAfterCombat = false
-local suppressing = false
-local enteredWorldAt = 0
+local MAX_BUTTONS = 12
+local ICON_SIZE = 36
+local ICON_GAP = 4
+local PAD = 8
+local TITLE_HEIGHT = 14
+local TITLE_GAP = 4
+local EQUIP_WATCH_SECONDS = 2.0
+local SCAN_INTERVAL = 0.2
 local LOGIN_GRACE_SECONDS = 6
+local RECENT_ADD_SECONDS = 2.0
+local GLOW_KEY = "BanbiRuneSpell"
+local COMBAT_MSG_THROTTLE = 2.0
+local INTRO_DURATION = 0.25
+local INTRO_OFFSET = 20
+local QUESTION_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
+
+local spellSnap = {} -- [officialName] = info
+local pendingPopup = {} -- [officialName] = info
+local pendingLearn = {} -- [officialName] = true  -- 聊天/学会事件点名、技能书尚未刷出
+local dismissed = {} -- [officialName] = true
+local recentAdds = {} -- array of { at=, info= }
+local appeared = {} -- [officialName] = true  -- 本轮已播过入场动画
+local enteredWorldAt = 0
 local watchUntil = 0
-local debounceLeft = 0
-local retryElapsed = 0
-local restoreQueued = false
+local scanElapsed = 0
+local combatMsgAt = 0
+local snapshotReady = false
 
 local function Debug(...)
 	if not debugMode then return end
-	local parts = {"|cff00ff00[符文条]|r"}
+	local parts = { "|cff00ff00[符文技能]|r" }
 	for i = 1, select("#", ...) do
 		parts[#parts + 1] = tostring(select(i, ...))
 	end
 	DEFAULT_CHAT_FRAME:AddMessage(table.concat(parts, " "))
 end
 
-local function GetCharKey()
-	local name = UnitName("player")
-	local realm = GetRealmName()
-	if not name or name == "" or not realm or realm == "" then
-		return nil
-	end
-	return name .. "-" .. realm
+local function PrintMsg(msg)
+	print("|cff00ff00[符文技能]|r " .. tostring(msg))
 end
 
-local function MigrateFromBbTools()
-	if not addon.db or not addon.db.global then return end
-	local g = addon.db.global
-	g.migrated = g.migrated or {}
-	if g.migrated.runeActionBar then return end
-	g.migrated.runeActionBar = true
-	if not (_G.bbToolsDB and _G.bbToolsDB.runeActionBar and _G.bbToolsDB.runeActionBar.chars) then
-		return
-	end
-	g.runeActionBar = g.runeActionBar or { chars = {} }
-	g.runeActionBar.chars = g.runeActionBar.chars or {}
-	local imported = 0
-	for key, charDB in pairs(_G.bbToolsDB.runeActionBar.chars) do
-		if type(charDB) == "table" and type(charDB.slots) == "table" and not g.runeActionBar.chars[key] then
-			g.runeActionBar.chars[key] = { slots = {} }
-			for slotKey, info in pairs(charDB.slots) do
-				g.runeActionBar.chars[key].slots[slotKey] = info
-			end
-			imported = imported + 1
-		end
-	end
-	if imported > 0 then
-		print("|cff00ff00[符文条]|r 已从 bbToolsDB 导入 " .. imported .. " 个角色的动作条记忆。")
-	end
-end
-
-local function EnsureDB()
-	if not addon.db then return nil end
-	addon.db.global = addon.db.global or {}
-	local g = addon.db.global
-	g.runeActionBar = g.runeActionBar or { chars = {} }
-	g.runeActionBar.chars = g.runeActionBar.chars or {}
-	local key = GetCharKey()
-	if not key then return nil end
-	if not g.runeActionBar.chars[key] then
-		g.runeActionBar.chars[key] = { slots = {} }
-	end
-	if not g.runeActionBar.chars[key].slots then
-		g.runeActionBar.chars[key].slots = {}
-	end
-	return g.runeActionBar.chars[key]
-end
-
-local function PersistMemory()
-	local charDB = EnsureDB()
-	if not charDB then return end
-	local slots = {}
-	for slot, info in pairs(memory) do
-		if info and info.type and info.name then
-			slots[tostring(slot)] = {
-				type = info.type,
-				name = info.name,
-				pickup = info.pickup,
-				texture = info.texture,
-			}
-		end
-	end
-	charDB.slots = slots
+local function Cfg()
+	return addon:GetFeatureConfig(KEY)
 end
 
 local function WipeTable(t)
@@ -114,22 +68,12 @@ local function WipeTable(t)
 	end
 end
 
-local function LoadMemory()
-	WipeTable(memory)
-	WipeTable(pending)
-	local charDB = EnsureDB()
-	if not charDB or not charDB.slots then return end
-	for slotKey, info in pairs(charDB.slots) do
-		local slot = tonumber(slotKey)
-		if slot and info and info.type and info.name then
-			memory[slot] = {
-				type = info.type,
-				name = info.name,
-				pickup = info.pickup or info.name,
-				texture = info.texture,
-			}
-		end
+local function InLoginGrace()
+	-- 尚未进世界时也视为宽限，避免登录阶段技能书抖动误弹
+	if enteredWorldAt <= 0 then
+		return true
 	end
+	return (GetTime() - enteredWorldAt) < LOGIN_GRACE_SECONDS
 end
 
 local function EnsureTooltip()
@@ -147,7 +91,6 @@ local function StripColors(text)
 	return text
 end
 
--- 动作条上就是正式技能名；只去掉颜色码和等级括号，不做名称映射
 local function NormalizeOfficialSpellName(spellName)
 	spellName = StripColors(spellName)
 	if not spellName then
@@ -161,16 +104,6 @@ local function NormalizeOfficialSpellName(spellName)
 	return plain
 end
 
-local function GetActionSlotName(slot)
-	EnsureTooltip()
-	tip:ClearLines()
-	tip:SetAction(slot)
-	local text = _G["ElvUI_Banbi_RuneTipTextLeft1"]
-	local name = text and text:GetText() or nil
-	tip:Hide()
-	return StripColors(name)
-end
-
 local function RankNumber(rank)
 	if not rank or rank == "" then
 		return 0
@@ -179,7 +112,6 @@ local function RankNumber(rank)
 	return n or 0
 end
 
--- 与 MySlot 一致：书页索引 -> "正式技能名" 或 "正式技能名(等级)"
 local function SpellPickupStringFromBookIndex(bookIndex)
 	if not bookIndex or bookIndex == 0 then
 		return nil, nil
@@ -195,7 +127,6 @@ local function SpellPickupStringFromBookIndex(bookIndex)
 	return name, name
 end
 
--- 按名称查找技能书：必须取最高等级（同名技能书中靠前的多为 1 级）
 local function FindSpellBookIndexByName(spellName)
 	local official = NormalizeOfficialSpellName(spellName)
 	if not official then
@@ -240,442 +171,704 @@ local function FindSpellBookIndexByName(spellName)
 	if bestIndex then
 		return bestIndex, bestOfficial, bestWithRank
 	end
-
 	return nil
 end
 
-local function CaptureSlot(slot)
-	if not HasAction(slot) then
-		return nil
-	end
-
-	local texture = GetActionTexture(slot)
-
-	if GetActionInfo then
-		local actionType, id = GetActionInfo(slot)
-		if actionType == "macro" then
-			local macroName = (GetMacroInfo(id))
-			if macroName and macroName ~= "" then
-				return { type = "macro", name = macroName, pickup = macroName, texture = texture }
-			end
-		elseif actionType == "spell" then
-			-- 本客户端 GetActionInfo("spell") 的 id 是技能书索引（同 MySlot）
-			local name, pickup = SpellPickupStringFromBookIndex(id)
-			if not name then
-				name = GetActionSlotName(slot)
-				pickup = name
-			end
-			if name and name ~= "" then
-				return { type = "spell", name = name, pickup = pickup or name, texture = texture, bookIndex = id }
-			end
-		elseif actionType == "item" then
-			local name = GetItemInfo(id) or GetActionSlotName(slot)
-			if name and name ~= "" then
-				return { type = "item", name = name, pickup = id or name, texture = texture, itemID = id }
-			end
-		end
-	end
-
-	local macroName = GetActionText(slot)
-	if macroName and macroName ~= "" then
-		return { type = "macro", name = macroName, pickup = macroName, texture = texture }
-	end
-
-	local name = GetActionSlotName(slot)
-	if not name or name == "" then
-		return nil
-	end
-
-	if IsEquippedAction(slot) or IsConsumableAction(slot) then
-		return { type = "item", name = name, pickup = name, texture = texture }
-	end
-
-	return { type = "spell", name = name, pickup = name, texture = texture }
+local function GetActionSlotName(slot)
+	EnsureTooltip()
+	tip:ClearLines()
+	tip:SetAction(slot)
+	local text = _G["ElvUI_Banbi_RuneTipTextLeft1"]
+	local name = text and text:GetText() or nil
+	tip:Hide()
+	return StripColors(name)
 end
 
-local function CanPlace(info)
-	if not info or not info.type or not info.name then
+local function IsPassiveBookSpell(bookIndex)
+	if not IsPassiveSpell or not bookIndex then
 		return false
 	end
-	if info.type == "spell" then
-		return FindSpellBookIndexByName(info.pickup or info.name) ~= nil
-	elseif info.type == "macro" then
-		local idx = GetMacroIndexByName(info.name)
-		return idx and idx > 0
-	elseif info.type == "item" then
-		if type(info.pickup) == "number" then
-			return GetItemCount(info.pickup) > 0 or IsEquippedItem(info.pickup)
+	local ok, passive = pcall(IsPassiveSpell, bookIndex, BOOKTYPE_SPELL)
+	return ok and passive and true or false
+end
+
+local function ScanSpellBook()
+	local snap = {}
+	local i = 1
+	while true do
+		local name, rank = GetSpellName(i, BOOKTYPE_SPELL)
+		if not name then
+			break
 		end
-		return GetItemCount(info.name) > 0 or IsEquippedItem(info.name)
-	end
-	return false
-end
-
-local function IsCursorBusy()
-	if CursorHasItem and CursorHasItem() then
-		return true
-	end
-	if CursorHasMoney and CursorHasMoney() then
-		return true
-	end
-	if GetCursorInfo then
-		return GetCursorInfo() ~= nil
-	end
-	return false
-end
-
-local function SlotSpellMatches(slot, wantName)
-	local got = NormalizeOfficialSpellName(GetActionSlotName(slot))
-	local want = NormalizeOfficialSpellName(wantName)
-	return got and want and got == want
-end
-
--- PlaceAction 每次都会响入栏音；批量回填时临时静音（钩子 + SFX）
-local muteDepth = 0
-local savedEnableSFX
-local hookedPlaySound
-local hookedPlaySoundFile
-
-local function BeginMutePlaceSounds()
-	muteDepth = muteDepth + 1
-	if muteDepth > 1 then
-		return
-	end
-	if GetCVar and SetCVar then
-		savedEnableSFX = GetCVar("Sound_EnableSFX")
-		SetCVar("Sound_EnableSFX", "0")
-	end
-	hookedPlaySound = _G.PlaySound
-	hookedPlaySoundFile = _G.PlaySoundFile
-	_G.PlaySound = function() end
-	if _G.PlaySoundFile then
-		_G.PlaySoundFile = function() end
-	end
-end
-
-local function EndMutePlaceSounds()
-	if muteDepth <= 0 then
-		return
-	end
-	muteDepth = muteDepth - 1
-	if muteDepth > 0 then
-		return
-	end
-	if hookedPlaySound then
-		_G.PlaySound = hookedPlaySound
-		hookedPlaySound = nil
-	end
-	if hookedPlaySoundFile then
-		_G.PlaySoundFile = hookedPlaySoundFile
-		hookedPlaySoundFile = nil
-	end
-	if savedEnableSFX ~= nil and SetCVar then
-		SetCVar("Sound_EnableSFX", savedEnableSFX)
-		savedEnableSFX = nil
-	end
-end
-
-local function TryPickupSpellString(spellArg, slot, wantName)
-	if not spellArg or spellArg == "" then
-		return false
-	end
-	ClearCursor()
-	pcall(function() PickupSpell(spellArg) end)
-	PlaceAction(slot)
-	ClearCursor()
-	if HasAction(slot) and SlotSpellMatches(slot, wantName) then
-		return true
-	end
-	-- 放错技能则清掉，避免把错误技能留在格子上
-	if HasAction(slot) and not SlotSpellMatches(slot, wantName) then
-		PickupAction(slot)
-		ClearCursor()
-	end
-	return false
-end
-
-local function PlaceCaptured(slot, info)
-	if InCombatLockdown() or not info or HasAction(slot) or IsCursorBusy() then
-		return false
-	end
-
-	suppressing = true
-	local ok = false
-
-	if info.type == "spell" then
-		local pickup = info.pickup or info.name
-		local wantName = info.name or pickup
-		local attempts = {}
-
-		-- 记忆中的带等级字符串优先（本客户端 PickupSpell 吃技能名，不是书页索引）
-		if type(pickup) == "string" and pickup ~= "" then
-			attempts[#attempts + 1] = pickup
-		end
-		if info.bookIndex then
-			local _, rememberedRank = SpellPickupStringFromBookIndex(info.bookIndex)
-			if rememberedRank then
-				attempts[#attempts + 1] = rememberedRank
+		local official = NormalizeOfficialSpellName(name)
+		if official then
+			local pickup = (rank and rank ~= "") and (official .. "(" .. rank .. ")") or official
+			local texture
+			if GetSpellTexture then
+				texture = GetSpellTexture(i, BOOKTYPE_SPELL)
+			end
+			local info = {
+				name = official,
+				pickup = pickup,
+				rank = rank or "",
+				bookIndex = i,
+				texture = texture,
+				passive = IsPassiveBookSpell(i),
+			}
+			local prev = snap[official]
+			if not prev or RankNumber(info.rank) >= RankNumber(prev.rank) then
+				snap[official] = info
 			end
 		end
-		local _, name, withRank = FindSpellBookIndexByName(pickup)
-		if withRank then
-			attempts[#attempts + 1] = withRank
-		end
-		-- 无等级纯名容易落到 1 级，放最后兜底
-		if name and name ~= pickup then
-			attempts[#attempts + 1] = name
-		end
+		i = i + 1
+	end
+	return snap
+end
 
-		local seen = {}
-		for _, spellArg in ipairs(attempts) do
-			if spellArg and not seen[spellArg] then
-				seen[spellArg] = true
-				if TryPickupSpellString(spellArg, slot, wantName) then
-					ok = true
-					break
+local function CollectActionBarSpellNames()
+	local names = {}
+	for slot = 1, NUM_ACTION_SLOTS do
+		if HasAction(slot) then
+			local matched = false
+			if GetActionInfo then
+				local actionType, id = GetActionInfo(slot)
+				if actionType == "spell" then
+					local official = SpellPickupStringFromBookIndex(id)
+					if official then
+						names[official] = true
+						matched = true
+					end
+				end
+			end
+			if not matched then
+				local official = NormalizeOfficialSpellName(GetActionSlotName(slot))
+				if official then
+					names[official] = true
 				end
 			end
 		end
-		Debug("恢复技能", slot, info.name, ok and "成功" or "失败", withRank or pickup or "")
-	elseif info.type == "macro" then
-		local idx = GetMacroIndexByName(info.name)
-		if idx and idx > 0 then
-			ClearCursor()
-			PickupMacro(idx)
-			PlaceAction(slot)
-			ClearCursor()
-			ok = HasAction(slot) and true or false
-			Debug("恢复宏", slot, info.name, ok and "成功" or "失败")
-		end
-	elseif info.type == "item" then
-		ClearCursor()
-		if type(info.pickup) == "number" then
-			pcall(function() PickupItem(info.pickup) end)
+	end
+	return names
+end
+
+local function IsSpellOnActionBar(spellName, barNames)
+	local official = NormalizeOfficialSpellName(spellName)
+	if not official then
+		return false
+	end
+	if barNames then
+		return barNames[official] and true or false
+	end
+	return CollectActionBarSpellNames()[official] and true or false
+end
+
+local function ApplyButtonSkin(btn)
+	if not btn then
+		return
+	end
+	local E = addon.GetE and addon:GetE()
+	if btn.icon then
+		if E and E.TexCoords then
+			btn.icon:SetTexCoord(unpack(E.TexCoords))
 		else
-			pcall(function() PickupItem(info.name) end)
+			btn.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 		end
-		PlaceAction(slot)
-		ClearCursor()
-		ok = HasAction(slot) and true or false
-		Debug("恢复物品", slot, info.name, ok and "成功" or "失败")
+	end
+end
+
+local function PersistPosition()
+	if not popup then
+		return
+	end
+	local cfg = Cfg()
+	if not cfg then
+		return
+	end
+	local point, _, relPoint, x, y = popup:GetPoint(1)
+	cfg.anchor = point or "CENTER"
+	cfg.relPoint = relPoint or "CENTER"
+	cfg.posX = x or 0
+	cfg.posY = y or -180
+end
+
+local function ApplyPosition()
+	if not popup then
+		return
+	end
+	local cfg = Cfg() or {}
+	popup:ClearAllPoints()
+	popup:SetPoint(cfg.anchor or "CENTER", UIParent, cfg.relPoint or "CENTER", cfg.posX or 0, cfg.posY or -180)
+end
+
+local function CursorHoldingSpell()
+	if GetCursorInfo then
+		local cursorType = GetCursorInfo()
+		return cursorType == "spell"
+	end
+	if _G.CursorHasSpell then
+		return _G.CursorHasSpell() and true or false
+	end
+	return false
+end
+
+local function TryPickupSpell(info)
+	if not info then
+		return false
+	end
+	if InCombatLockdown and InCombatLockdown() then
+		local now = GetTime()
+		if now - combatMsgAt >= COMBAT_MSG_THROTTLE then
+			combatMsgAt = now
+			PrintMsg(L["Cannot drag rune spells in combat."] or "战斗中无法拖动符文技能，请脱战后操作。")
+		end
+		return false
 	end
 
-	suppressing = false
-	return ok
+	local attempts = {}
+	if info.pickup and info.pickup ~= "" then
+		attempts[#attempts + 1] = info.pickup
+	end
+	local bookIndex, _, withRank = FindSpellBookIndexByName(info.pickup or info.name)
+	if withRank then
+		attempts[#attempts + 1] = withRank
+	end
+	if info.name then
+		attempts[#attempts + 1] = info.name
+	end
+	if bookIndex then
+		attempts[#attempts + 1] = bookIndex
+	end
+
+	local seen = {}
+	ClearCursor()
+	for _, spellArg in ipairs(attempts) do
+		if spellArg and not seen[spellArg] then
+			seen[spellArg] = true
+			-- 本客户端 PickupSpell 优先吃技能名；再试带 bookType 的写法
+			pcall(PickupSpell, spellArg)
+			if not CursorHoldingSpell() then
+				pcall(PickupSpell, spellArg, BOOKTYPE_SPELL)
+			end
+			if CursorHoldingSpell() then
+				Debug("拿起技能", info.name, spellArg)
+				return true
+			end
+			ClearCursor()
+		end
+	end
+	Debug("拿起技能失败", info.name)
+	return false
+end
+
+local function StopButtonGlow(btn)
+	if btn and addon.StopPixelGlow then
+		addon:StopPixelGlow(btn, GLOW_KEY)
+	end
+end
+
+local function StartButtonGlow(btn)
+	if btn and addon.StartPixelGlow then
+		addon:StartPixelGlow(btn, GLOW_KEY)
+	end
+end
+
+local function SnapButton(btn)
+	if not btn or not popup then
+		return
+	end
+	btn:SetScript("OnUpdate", nil)
+	btn.introElapsed = nil
+	btn:SetAlpha(1)
+	if btn.finalX and btn.finalY then
+		btn:ClearAllPoints()
+		btn:SetPoint("TOPLEFT", popup, "TOPLEFT", btn.finalX, btn.finalY)
+	end
+end
+
+local function StopIntro(btn)
+	if not btn then
+		return
+	end
+	btn:SetScript("OnUpdate", nil)
+	btn.introElapsed = nil
+	btn:SetAlpha(1)
+end
+
+local function StartIntro(btn, finalX, finalY)
+	if not btn or not popup then
+		return
+	end
+	btn.finalX = finalX
+	btn.finalY = finalY
+	btn.introElapsed = 0
+	btn:SetAlpha(0)
+	btn:ClearAllPoints()
+	btn:SetPoint("TOPLEFT", popup, "TOPLEFT", finalX, finalY + INTRO_OFFSET)
+	btn:SetScript("OnUpdate", function(self, dt)
+		self.introElapsed = (self.introElapsed or 0) + dt
+		local t = self.introElapsed / INTRO_DURATION
+		if t >= 1 then
+			SnapButton(self)
+			return
+		end
+		-- ease-out：先快后慢落到最终位置
+		local e = 1 - (1 - t) * (1 - t)
+		self:SetAlpha(e)
+		self:ClearAllPoints()
+		self:SetPoint("TOPLEFT", popup, "TOPLEFT", self.finalX, self.finalY + INTRO_OFFSET * (1 - e))
+	end)
+end
+
+local function PlaceButton(btn, finalX, finalY, playIntro)
+	if not btn then
+		return
+	end
+	btn.finalX = finalX
+	btn.finalY = finalY
+	if playIntro then
+		StartIntro(btn, finalX, finalY)
+		return
+	end
+	if btn.introElapsed then
+		-- 动画未结束时若格子重排，只改落点，不重播
+		return
+	end
+	SnapButton(btn)
+end
+
+local function HideSpellButton(btn)
+	if not btn then
+		return
+	end
+	StopIntro(btn)
+	StopButtonGlow(btn)
+	btn.spellInfo = nil
+	btn:Hide()
+end
+
+local function RefreshPopup()
+	if not popup then
+		return
+	end
+
+	local list = {}
+	local barNames = CollectActionBarSpellNames()
+	for name, info in pairs(pendingPopup) do
+		if dismissed[name] or not spellSnap[name] then
+			pendingPopup[name] = nil
+		elseif IsSpellOnActionBar(name, barNames) then
+			pendingPopup[name] = nil
+			Debug("已在动作条，隐藏", name)
+		else
+			pendingPopup[name] = spellSnap[name] or info
+			list[#list + 1] = pendingPopup[name]
+		end
+	end
+
+	table.sort(list, function(a, b)
+		return (a.name or "") < (b.name or "")
+	end)
+
+	local count = math.min(#list, MAX_BUTTONS)
+	if count == 0 then
+		for i = 1, MAX_BUTTONS do
+			HideSpellButton(buttons[i])
+		end
+		WipeTable(appeared)
+		popup:Hide()
+		return
+	end
+
+	local width = PAD * 2 + count * ICON_SIZE + (count - 1) * ICON_GAP
+	if popup.title then
+		local titleWidth = (popup.title:GetStringWidth() or 0) + PAD * 2
+		if titleWidth > width then
+			width = titleWidth
+		end
+	end
+	local height = PAD * 2 + TITLE_HEIGHT + TITLE_GAP + ICON_SIZE
+	popup:SetWidth(width)
+	popup:SetHeight(height)
+
+	local iconTop = -(PAD + TITLE_HEIGHT + TITLE_GAP)
+	local iconRowWidth = count * ICON_SIZE + (count - 1) * ICON_GAP
+	local iconLeft = math.floor((width - iconRowWidth) / 2)
+
+	local stillShown = {}
+	for i = 1, MAX_BUTTONS do
+		local btn = buttons[i]
+		local info = list[i]
+		if btn and info and i <= count then
+			local finalX = iconLeft + (i - 1) * (ICON_SIZE + ICON_GAP)
+			local finalY = iconTop
+			local playIntro = not appeared[info.name]
+			btn.spellInfo = info
+			if btn.icon then
+				btn.icon:SetTexture(info.texture or QUESTION_ICON)
+			end
+			PlaceButton(btn, finalX, finalY, playIntro)
+			btn:Show()
+			if not btn._banbiGlowOn then
+				StartButtonGlow(btn)
+			end
+			stillShown[info.name] = true
+		else
+			HideSpellButton(btn)
+		end
+	end
+	appeared = stillShown
+
+	popup:Show()
+end
+
+local function ConsiderPopup(info)
+	if not info or not info.name then
+		return
+	end
+	-- 聊天/学会事件点名的技能，即使客户端标成被动也弹出，避免私服标记不准漏掉
+	if info.passive and not pendingLearn[info.name] then
+		Debug("跳过被动", info.name)
+		return
+	end
+	if dismissed[info.name] then
+		Debug("已关闭，跳过", info.name)
+		return
+	end
+	if IsSpellOnActionBar(info.name) then
+		Debug("已在动作条，跳过", info.name)
+		return
+	end
+	pendingPopup[info.name] = info
+	pendingLearn[info.name] = nil
+	Debug("待弹出", info.name, info.pickup)
+end
+
+local function FlushPendingLearn()
+	for name in pairs(pendingLearn) do
+		local info = spellSnap[name]
+		if info then
+			ConsiderPopup(info)
+		end
+	end
+end
+
+local LEARNED_PATTERNS = {
+	"学习了新技能",
+	"学会了新技能",
+	"学会新的技能",
+	"学会新的法术",
+	"学会了技能",
+	"学会了法术",
+	"你学会了",
+	"learned a new spell",
+	"learned a new ability",
+	"You have learned",
+}
+
+local function IsLearnedSpellMessage(msg)
+	local plain = StripColors(msg)
+	if not plain then
+		return false
+	end
+	local lower = string.lower(plain)
+	for i = 1, #LEARNED_PATTERNS do
+		local pat = LEARNED_PATTERNS[i]
+		if plain:find(pat, 1, true) or lower:find(string.lower(pat), 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function ParseLearnedSpellName(msg)
+	if not msg or msg == "" then
+		return nil
+	end
+	local linkName = msg:match("|h%[(.-)%]|h")
+	if linkName then
+		return NormalizeOfficialSpellName(linkName)
+	end
+	local plain = StripColors(msg)
+	if not plain then
+		return nil
+	end
+	local name = plain:match("[：:]%s*(.+)$")
+	if not name then
+		name = plain:match("学习了新技能%s*(.+)$")
+			or plain:match("学会了新技能%s*(.+)$")
+			or plain:match("learned a new spell:%s*(.+)$")
+			or plain:match("learned a new ability:%s*(.+)$")
+	end
+	if not name then
+		return nil
+	end
+	name = name:gsub("%p+$", "")
+	return NormalizeOfficialSpellName(name)
+end
+
+local function RememberLearnedSpell(spellName)
+	local official = NormalizeOfficialSpellName(spellName)
+	if not official then
+		return
+	end
+	pendingLearn[official] = true
+	Debug("点名新技能", official)
+end
+
+local function PruneRecentAdds()
+	local now = GetTime()
+	local kept = {}
+	for i = 1, #recentAdds do
+		local entry = recentAdds[i]
+		if entry and entry.at and (now - entry.at) <= RECENT_ADD_SECONDS then
+			kept[#kept + 1] = entry
+		end
+	end
+	recentAdds = kept
+end
+
+local function ProcessSpellBookChange(allowPopup)
+	local newSnap = ScanSpellBook()
+
+	for name in pairs(spellSnap) do
+		if not newSnap[name] then
+			pendingPopup[name] = nil
+			dismissed[name] = nil
+			Debug("技能消失", name)
+		end
+	end
+
+	local added = {}
+	for name, info in pairs(newSnap) do
+		if snapshotReady and not spellSnap[name] then
+			added[#added + 1] = info
+		end
+	end
+
+	spellSnap = newSnap
+	snapshotReady = true
+
+	if InLoginGrace() then
+		WipeTable(pendingPopup)
+		RefreshPopup()
+		Debug("登录宽限期，只同步技能书")
+		return
+	end
+
+	if allowPopup then
+		for i = 1, #added do
+			ConsiderPopup(added[i])
+		end
+		FlushPendingLearn()
+	elseif #added > 0 then
+		local now = GetTime()
+		for i = 1, #added do
+			recentAdds[#recentAdds + 1] = { at = now, info = added[i] }
+		end
+		PruneRecentAdds()
+	end
+
+	RefreshPopup()
+end
+
+local function FlushRecentAdds()
+	PruneRecentAdds()
+	if InLoginGrace() then
+		recentAdds = {}
+		return
+	end
+	for i = 1, #recentAdds do
+		local entry = recentAdds[i]
+		if entry and entry.info then
+			local current = spellSnap[entry.info.name]
+			if current then
+				ConsiderPopup(current)
+			end
+		end
+	end
+	recentAdds = {}
+	RefreshPopup()
 end
 
 local function StopWatch()
 	watchUntil = 0
-	debounceLeft = 0
-	retryElapsed = 0
-	restoreQueued = false
+	scanElapsed = 0
 	if eventFrame then
 		eventFrame:SetScript("OnUpdate", nil)
 	end
 end
 
-local function CountPending()
-	local n = 0
-	for _ in pairs(pending) do
-		n = n + 1
-	end
-	return n
-end
-
--- 只处理 pending：原先记住、换装后变空的孔；同一帧批量 PlaceAction（静音）
-local function TryRestorePending()
-	if not enabled then
-		return false
-	end
-	if InCombatLockdown() then
-		needRestoreAfterCombat = true
-		return false
-	end
-	if IsCursorBusy() then
-		return false
-	end
-
-	local changed = false
-	local stillNeed = false
-
-	BeginMutePlaceSounds()
-	local okRun, err = pcall(function()
-		for slot, info in pairs(pending) do
-			if HasAction(slot) then
-				pending[slot] = nil
-			elseif CanPlace(info) then
-				if PlaceCaptured(slot, info) then
-					pending[slot] = nil
-					changed = true
-				else
-					stillNeed = true
-				end
-			else
-				-- 技能书尚未刷出，保留 pending 短时重试
-				stillNeed = true
-			end
-		end
-	end)
-	EndMutePlaceSounds()
-	if not okRun then
-		Debug("回填异常", err)
-	end
-
-	if changed then
-		PersistMemory()
-	end
-	return stillNeed
-end
-
-local function ScheduleRestore(reason)
+local function StartSpellWatch(reason)
 	if not enabled then
 		return
 	end
-	-- 事件风暴只重置防抖，不立刻回填、不重启长轮询
-	debounceLeft = RESTORE_DEBOUNCE
-	watchUntil = GetTime() + RESTORE_WATCH_SECONDS
-	restoreQueued = true
-	Debug("安排恢复(防抖)", reason or "", "待填", CountPending())
+	watchUntil = GetTime() + EQUIP_WATCH_SECONDS
+	scanElapsed = 0
+	Debug("技能监视", reason or "")
+	FlushRecentAdds()
+	ProcessSpellBookChange(true)
+	FlushPendingLearn()
+	RefreshPopup()
 
-	eventFrame:SetScript("OnUpdate", function(self, dt)
+	eventFrame:SetScript("OnUpdate", function(_, dt)
 		if GetTime() > watchUntil then
 			StopWatch()
 			return
 		end
-
-		if restoreQueued then
-			debounceLeft = debounceLeft - dt
-			if debounceLeft > 0 then
-				return
-			end
-			restoreQueued = false
-			retryElapsed = 0
-			local stillNeed = TryRestorePending()
-			if not stillNeed or CountPending() == 0 then
-				StopWatch()
-			end
+		scanElapsed = scanElapsed + dt
+		if scanElapsed < SCAN_INTERVAL then
 			return
 		end
-
-		-- 仅当还有「空孔 + 技能未就绪」时短时重试，不再每 0.25s 全量扫
-		retryElapsed = retryElapsed + dt
-		if retryElapsed < RESTORE_RETRY_INTERVAL then
-			return
-		end
-		retryElapsed = 0
-		if CountPending() == 0 then
-			StopWatch()
-			return
-		end
-		local stillNeed = TryRestorePending()
-		if not stillNeed or CountPending() == 0 then
-			StopWatch()
-		end
+		scanElapsed = 0
+		ProcessSpellBookChange(true)
 	end)
 end
 
-local function SnapshotAllSlots()
-	for slot = 1, NUM_ACTION_SLOTS do
-		local info = CaptureSlot(slot)
-		if info then
-			memory[slot] = info
-			pending[slot] = nil
-		end
+local function OnSpellButtonEnter(self)
+	local info = self.spellInfo
+	if not info then
+		return
 	end
-	PersistMemory()
-	Debug("已快照动作条")
+	GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+	local bookIndex = FindSpellBookIndexByName(info.pickup or info.name)
+	if bookIndex then
+		GameTooltip:SetSpell(bookIndex, BOOKTYPE_SPELL)
+	else
+		GameTooltip:SetText(info.name or "")
+	end
+	GameTooltip:Show()
 end
 
-local function OnActionBarSlotChanged(slot)
-	if not enabled or suppressing or not slot or slot < 1 or slot > NUM_ACTION_SLOTS then
-		return
-	end
-
-	if HasAction(slot) then
-		local info = CaptureSlot(slot)
-		if info then
-			memory[slot] = info
-			pending[slot] = nil
-			PersistMemory()
-			Debug("记住", slot, info.type, info.name)
-		end
-		return
-	end
-
-	local prev = memory[slot]
-	if not prev then
-		return
-	end
-
-	-- 玩家拖走时鼠标上通常有技能/宏；客户端因脱装清空时鼠标是空的
-	if IsCursorBusy() then
-		Debug("手动清空", slot, prev.name)
-		memory[slot] = nil
-		pending[slot] = nil
-		PersistMemory()
-		return
-	end
-
-	Debug("待恢复", slot, prev.type, prev.name)
-	pending[slot] = prev
-	-- 登录刚完成时动作条会抖动，跳过回填；真正换装走 EQUIPMENT 事件
-	if enteredWorldAt > 0 and (GetTime() - enteredWorldAt) < LOGIN_GRACE_SECONDS then
-		Debug("登录宽限期内，跳过格子回填", slot)
-		return
-	end
-	-- 单格清空只记 pending；回填由换装事件防抖统一触发，避免每格开一轮轮询
-	ScheduleRestore("slot-cleared")
+local function OnSpellButtonLeave()
+	GameTooltip:Hide()
 end
 
--- 只把「记忆里有、当前空」的孔标成待填
-local function MarkMissingSlotsPending()
-	for slot, info in pairs(memory) do
-		if not HasAction(slot) then
-			pending[slot] = info
-		else
-			pending[slot] = nil
-		end
+local function OnSpellButtonClick(self, button)
+	if button ~= "RightButton" then
+		return
 	end
+	local info = self.spellInfo
+	if not info or not info.name then
+		return
+	end
+	dismissed[info.name] = true
+	pendingPopup[info.name] = nil
+	Debug("右键关闭", info.name)
+	RefreshPopup()
 end
 
-local function OnEvent(self, event, ...)
+local function OnSpellButtonDragStart(self)
+	SnapButton(self)
+	TryPickupSpell(self.spellInfo)
+end
+
+local function CreateSpellButton(parent, index)
+	local btn = CreateFrame("Button", "ElvUI_Banbi_RuneSpellBtn" .. index, parent)
+	btn:SetWidth(ICON_SIZE)
+	btn:SetHeight(ICON_SIZE)
+	btn:RegisterForClicks("RightButtonUp")
+	btn:RegisterForDrag("LeftButton")
+	btn:SetScript("OnClick", OnSpellButtonClick)
+	btn:SetScript("OnDragStart", OnSpellButtonDragStart)
+	btn:SetScript("OnEnter", OnSpellButtonEnter)
+	btn:SetScript("OnLeave", OnSpellButtonLeave)
+
+	local icon = btn:CreateTexture(nil, "ARTWORK")
+	icon:SetAllPoints(btn)
+	icon:SetTexture(QUESTION_ICON)
+	btn.icon = icon
+
+	btn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+	ApplyButtonSkin(btn)
+	btn:Hide()
+	return btn
+end
+
+local function EnsurePopup()
+	if popup then
+		return popup
+	end
+
+	popup = CreateFrame("Frame", "ElvUI_Banbi_RuneSpellPopup", UIParent)
+	popup:SetFrameStrata("DIALOG")
+	popup:SetClampedToScreen(true)
+	popup:SetMovable(true)
+	popup:EnableMouse(true)
+	popup:RegisterForDrag("LeftButton")
+	popup:SetScript("OnDragStart", function(self)
+		if InCombatLockdown and InCombatLockdown() then
+			return
+		end
+		self:StartMoving()
+	end)
+	popup:SetScript("OnDragStop", function(self)
+		self:StopMovingOrSizing()
+		PersistPosition()
+	end)
+	popup:Hide()
+
+	ApplyPosition()
+
+	popup.title = popup:CreateFontString(nil, "OVERLAY")
+	popup.title:SetFont(STANDARD_TEXT_FONT, 12, "OUTLINE")
+	popup.title:SetPoint("TOP", popup, "TOP", 0, -PAD)
+	popup.title:SetText(L["Newly learned skills"] or "新学习的技能")
+	popup.title:SetTextColor(1, 0.82, 0)
+
+	for i = 1, MAX_BUTTONS do
+		buttons[i] = CreateSpellButton(popup, i)
+	end
+	return popup
+end
+
+local function OnEvent(_, event, ...)
 	if not enabled then
 		return
 	end
 
 	if event == "ACTIONBAR_SLOT_CHANGED" then
-		OnActionBarSlotChanged(...)
-	elseif event == "PLAYER_EQUIPMENT_CHANGED" or event == "EQUIPMENT_SWAP_FINISHED" then
-		MarkMissingSlotsPending()
-		if CountPending() > 0 then
-			ScheduleRestore(event)
+		if next(pendingPopup) then
+			RefreshPopup()
 		end
-	elseif event == "PLAYER_REGEN_ENABLED" then
-		if needRestoreAfterCombat then
-			needRestoreAfterCombat = false
-			MarkMissingSlotsPending()
-			if CountPending() > 0 then
-				ScheduleRestore("regen")
-			end
+	elseif event == "PLAYER_EQUIPMENT_CHANGED" or event == "EQUIPMENT_SWAP_FINISHED" then
+		StartSpellWatch(event)
+	elseif event == "LEARNED_SPELL_IN_TAB" then
+		local spellID = ...
+		if spellID and GetSpellInfo then
+			RememberLearnedSpell(GetSpellInfo(spellID))
+		end
+		StartSpellWatch(event)
+	elseif event == "SPELLS_CHANGED" then
+		local watching = watchUntil > 0 and GetTime() <= watchUntil
+		ProcessSpellBookChange(watching)
+	elseif event == "CHAT_MSG_SYSTEM" or event == "CHAT_MSG_SKILL" then
+		local msg = ...
+		if IsLearnedSpellMessage(msg) then
+			RememberLearnedSpell(ParseLearnedSpellName(msg))
+			Debug("聊天学会", StripColors(msg) or msg)
+			StartSpellWatch(event)
 		end
 	elseif event == "PLAYER_ENTERING_WORLD" then
-		-- 进游戏只同步记忆，不回填（避免登录多余写入）
 		enteredWorldAt = GetTime()
-		LoadMemory()
-		for slot = 1, NUM_ACTION_SLOTS do
-			if HasAction(slot) then
-				local info = CaptureSlot(slot)
-				if info then
-					memory[slot] = info
-					pending[slot] = nil
-				end
-			end
-		end
-		WipeTable(pending)
-		PersistMemory()
+		WipeTable(pendingPopup)
+		WipeTable(pendingLearn)
+		WipeTable(dismissed)
+		recentAdds = {}
+		WipeTable(appeared)
+		snapshotReady = false
+		spellSnap = ScanSpellBook()
+		snapshotReady = true
 		StopWatch()
+		for i = 1, MAX_BUTTONS do
+			HideSpellButton(buttons[i])
+		end
+		if popup then
+			popup:Hide()
+		end
+		Debug("进入世界，同步技能书")
 	elseif event == "PLAYER_LOGIN" then
-		LoadMemory()
+		spellSnap = ScanSpellBook()
+		snapshotReady = true
 	end
 end
 
@@ -687,15 +880,27 @@ function RuneActionBar:Enable()
 		self:Initialize()
 	end
 	enabled = true
+	EnsurePopup()
+	ApplyPosition()
 	if eventFrame then
 		eventFrame:RegisterEvent("ACTIONBAR_SLOT_CHANGED")
 		eventFrame:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
 		eventFrame:RegisterEvent("EQUIPMENT_SWAP_FINISHED")
-		eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+		eventFrame:RegisterEvent("SPELLS_CHANGED")
+		eventFrame:RegisterEvent("LEARNED_SPELL_IN_TAB")
+		eventFrame:RegisterEvent("CHAT_MSG_SYSTEM")
+		eventFrame:RegisterEvent("CHAT_MSG_SKILL")
 		eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 		eventFrame:RegisterEvent("PLAYER_LOGIN")
 	end
-	SnapshotAllSlots()
+	spellSnap = ScanSpellBook()
+	snapshotReady = true
+	WipeTable(pendingPopup)
+	WipeTable(pendingLearn)
+	WipeTable(dismissed)
+	WipeTable(appeared)
+	recentAdds = {}
+	RefreshPopup()
 end
 
 function RuneActionBar:Disable()
@@ -704,8 +909,19 @@ function RuneActionBar:Disable()
 	end
 	enabled = false
 	StopWatch()
+	WipeTable(pendingPopup)
+	WipeTable(pendingLearn)
+	WipeTable(dismissed)
+	WipeTable(appeared)
+	recentAdds = {}
 	if eventFrame then
 		eventFrame:UnregisterAllEvents()
+	end
+	for i = 1, MAX_BUTTONS do
+		HideSpellButton(buttons[i])
+	end
+	if popup then
+		popup:Hide()
 	end
 end
 
@@ -718,78 +934,42 @@ function RuneActionBar:Initialize()
 		return
 	end
 	initialized = true
-
 	eventFrame = CreateFrame("Frame")
 	eventFrame:SetScript("OnEvent", OnEvent)
-
-	if EquipmentManager_EquipSet then
-		hooksecurefunc("EquipmentManager_EquipSet", function()
-			if enabled then
-				MarkMissingSlotsPending()
-				if CountPending() > 0 then
-					ScheduleRestore("equipset")
-				end
-			end
-		end)
-	end
-	if UseEquipmentSet and UseEquipmentSet ~= EquipmentManager_EquipSet then
-		hooksecurefunc("UseEquipmentSet", function()
-			if enabled then
-				MarkMissingSlotsPending()
-				if CountPending() > 0 then
-					ScheduleRestore("equipset")
-				end
-			end
-		end)
-	end
-
-	MigrateFromBbTools()
-	LoadMemory()
+	EnsurePopup()
 end
 
 function RuneActionBar:Dump()
-	print("|cff00ff00[符文条]|r 状态:", enabled and "开启" or "关闭")
-	local count = 0
-	for slot, info in pairs(memory) do
-		count = count + 1
-		local has = HasAction(slot)
-		local can = CanPlace(info)
-		print(string.format("  格子%d: %s/%s 在条=%s 可放=%s pickup=%s",
-			slot, info.type or "?", info.name or "?",
-			has and "是" or "否", can and "是" or "否",
-			tostring(info.pickup)))
+	PrintMsg(enabled and "状态: 开启" or "状态: 关闭")
+	local pendingCount = 0
+	for name, info in pairs(pendingPopup) do
+		pendingCount = pendingCount + 1
+		print(string.format("  待分配: %s pickup=%s", name, tostring(info.pickup)))
 	end
-	if count == 0 then
-		print("  （尚无记忆，请先把符文技能放到动作条上）")
+	if pendingCount == 0 then
+		print("  （当前没有待拖放的符文技能）")
 	end
-end
-
-function RuneActionBar:ForceRestore()
-	SnapshotAllSlots()
-	MarkMissingSlotsPending()
-	ScheduleRestore("manual")
-	print("|cff00ff00[符文条]|r 已手动触发恢复")
+	local known = 0
+	for _ in pairs(spellSnap) do
+		known = known + 1
+	end
+	print("  技能书条目: " .. known)
 end
 
 local function HandleRuneSlash(msg)
 	if not addon:IsFeatureEnabled(KEY) then
-		print("|cff00ff00[符文条]|r 功能未启用。")
+		PrintMsg("功能未启用。")
 		return
 	end
 	local input = msg and msg:match("^%s*(.-)%s*$") or ""
 	input = string.lower(input)
 	if input == "debug" then
 		debugMode = not debugMode
-		print("|cff00ff00[符文条]|r 调试: " .. (debugMode and "开" or "关"))
+		PrintMsg("调试: " .. (debugMode and "开" or "关"))
 	elseif input == "dump" or input == "status" then
 		RuneActionBar:Dump()
-	elseif input == "save" or input == "snap" then
-		SnapshotAllSlots()
-		print("|cff00ff00[符文条]|r 已重新记住当前动作条")
-	elseif input == "restore" or input == "fix" then
-		RuneActionBar:ForceRestore()
 	else
-		print("|cff00ff00[符文条]|r /bbrune save|restore|dump|debug")
+		PrintMsg("/bbrune dump|debug")
 	end
 end
 
@@ -820,29 +1000,13 @@ addon:RegisterFeature(KEY, {
 	default = true,
 	label = function() return L["Rune Action Bar Restore"] end,
 	desc = function()
-		return L["Remember rune spells on the action bar and put them back after gear swaps."]
+		return L["Show newly available rune spells after gear swaps so you can drag them to the action bar."]
 	end,
 	OnEnable = OnEnable,
 	OnDisable = OnDisable,
 	BuildOptions = function(section, C)
-		C:AddDescription(section, L["Use the buttons below to snapshot or restore rune spells on the action bar."])
-		C:AddButton(section, {
-			label = L["Save Action Bar Now"],
-			callback = function()
-				if enabled then
-					SnapshotAllSlots()
-					print("|cff00ff00[符文条]|r 已重新记住当前动作条")
-				end
-			end,
-		})
-		C:AddButton(section, {
-			label = L["Restore Now"],
-			callback = function()
-				if enabled then
-					RuneActionBar:ForceRestore()
-				end
-			end,
-		})
+		C:AddDescription(section, L["After equipping a rune, new spells pop up. Left-drag to the action bar, right-click to hide."]
+			or "装上符文后若出现新技能会弹出图标。左键拖到动作条，右键关闭。")
 	end,
 })
 

@@ -246,6 +246,10 @@ addon.defaults = {
             },
             runeBar = {
                 enabled = true,
+                anchor = "CENTER",
+                relPoint = "CENTER",
+                posX = 0,
+                posY = -180,
             },
             equipmentHelper = {
                 enabled = true,
