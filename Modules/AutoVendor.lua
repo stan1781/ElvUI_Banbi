@@ -1,4 +1,6 @@
 -- ElvUI_Banbi — auto sell / destroy / restock when a merchant is open.
+-- Sell list items auto-sell (and destroy if enabled) on MERCHANT_SHOW.
+-- Sell zone still requires the bag "Sell Zone" button.
 -- Sell/buy settings are per-character (char.autoVendor).
 -- Chest opening is account-wide (global.chestOpen); does not auto-loot (game handles it).
 
@@ -75,6 +77,17 @@ local pendingDestroy
 local boughtThisVisit = false
 local session
 local warnedCursor = false
+local queueSkippedUncached = false
+local autoListSellActive = false
+local listSellRetries = 0
+local listSellPasses = 0
+local listSellTimer
+local LIST_SELL_RETRY_MAX = 6
+local LIST_SELL_PASS_MAX = 8
+local TryAutoSellList
+local FinishMerchantBuyAndSummary
+local BuildQueue
+local StartTicker
 
 local chestQueue = {}
 local chestTicker
@@ -199,17 +212,6 @@ local function ParseItemID(text)
     return tonumber(id)
 end
 
-local function ParseSellLine(line)
-    if not line then
-        return nil
-    end
-    line = match(line, "^%s*(.-)%s*$") or ""
-    if line == "" then
-        return nil
-    end
-    return ParseItemID(line)
-end
-
 local function ParseBuyLine(line)
     return addon.ParseAutoVendorBuyLine(line)
 end
@@ -223,15 +225,72 @@ local function EachLine(text, fn)
     end
 end
 
+local function AddSellID(list, id)
+    id = tonumber(id)
+    if id and id > 0 then
+        list[id] = true
+    end
+end
+
+-- Shift-click inserts links without a newline, so one line may contain many items.
 function addon.ParseAutoVendorSellList(text)
     local list = {}
-    EachLine(text, function(line)
-        local id = ParseSellLine(line)
-        if id then
-            list[id] = true
-        end
-    end)
+    text = tostring(text or "")
+    if text == "" then
+        return list
+    end
+
+    for id in gmatch(text, "|Hitem:(%d+)") do
+        AddSellID(list, id)
+    end
+
+    local stripped = gsub(text, "|c%x%x%x%x%x%x%x%x|Hitem:.-|h.-|h|r", " ")
+    stripped = gsub(stripped, "|Hitem:.-|h.-|h|r?", " ")
+    for id in gmatch(stripped, "item:(%d+)") do
+        AddSellID(list, id)
+    end
+    stripped = gsub(stripped, "item:[%d:]+", " ")
+    for id in gmatch(stripped, "%d+") do
+        AddSellID(list, id)
+    end
     return list
+end
+
+local function NormalizeSellListText(text)
+    text = tostring(text or "")
+    text = gsub(text, "\r\n", "\n")
+    text = gsub(text, "\r", "\n")
+    if text == "" then
+        return ""
+    end
+
+    local lines = {}
+    local pos = 1
+    local len = #text
+    while pos <= len do
+        local _, skipEnd = find(text, "^[%s,;]+", pos)
+        if skipEnd then
+            pos = skipEnd + 1
+        else
+            local startPos, endPos = find(text, "^|c%x%x%x%x%x%x%x%x|Hitem:%d.-|h.-|h|r", pos)
+            if not startPos then
+                startPos, endPos = find(text, "^|Hitem:%d.-|h.-|h|r?", pos)
+            end
+            if not startPos then
+                startPos, endPos = find(text, "^item:%d[%d:]*", pos)
+            end
+            if not startPos then
+                startPos, endPos = find(text, "^%d+", pos)
+            end
+            if startPos then
+                tinsert(lines, text:sub(startPos, endPos))
+                pos = endPos + 1
+            else
+                pos = pos + 1
+            end
+        end
+    end
+    return table.concat(lines, "\n")
 end
 
 function addon.ParseAutoVendorBuyList(text)
@@ -252,6 +311,7 @@ local function ApplyListText(kind, text)
     end
     text = tostring(text or "")
     if kind == "sell" then
+        text = NormalizeSellListText(text)
         cfg.sellListText = text
         cfg.sellList = addon.ParseAutoVendorSellList(text)
     else
@@ -266,6 +326,7 @@ local function SyncListsFromText()
         return
     end
     if type(cfg.sellListText) == "string" and cfg.sellListText ~= "" then
+        cfg.sellListText = NormalizeSellListText(cfg.sellListText)
         cfg.sellList = addon.ParseAutoVendorSellList(cfg.sellListText)
     elseif type(cfg.sellList) ~= "table" then
         cfg.sellList = {}
@@ -472,6 +533,20 @@ local function StopTicker()
     if ticker then
         ticker:Hide()
     end
+end
+
+local function CancelListSellRetry()
+    if listSellTimer and addon.core and addon.core.CancelTimer then
+        addon.core:CancelTimer(listSellTimer, true)
+    end
+    listSellTimer = nil
+end
+
+local function ResetAutoListSell()
+    CancelListSellRetry()
+    autoListSellActive = false
+    listSellRetries = 0
+    listSellPasses = 0
 end
 
 local function SellInterval()
@@ -845,16 +920,37 @@ local function EnsureTicker()
     return ticker
 end
 
-local function StartTicker(immediate)
+StartTicker = function(immediate)
     EnsureTicker()
     ticker.elapsed = immediate and SellInterval() or 0
     ticker:Show()
 end
 
+FinishMerchantBuyAndSummary = function()
+    ResetAutoListSell()
+    if BuyEnabled() and IsBuySellTab() then
+        RunBuyRestock()
+    end
+    PrintSummary()
+end
+
 local function FinishMerchantActions()
     StopTicker()
-    RunBuyRestock()
-    PrintSummary()
+    -- Auto list sell: rescan leftovers (cache misses, new stacks) before restock.
+    if autoListSellActive and merchantOpen and SellEnabled() and IsBuySellTab()
+        and listSellPasses < LIST_SELL_PASS_MAX then
+        listSellPasses = listSellPasses + 1
+        BuildQueue(true, true)
+        if #queue > 0 then
+            StartTicker(true)
+            return
+        end
+        if queueSkippedUncached and listSellRetries < LIST_SELL_RETRY_MAX then
+            TryAutoSellList()
+            return
+        end
+    end
+    FinishMerchantBuyAndSummary()
 end
 
 ProcessQueueHead = function()
@@ -943,8 +1039,9 @@ local function ForEachBagSlot(callback, limit, order)
     end
 end
 
-local function BuildQueue(force)
+BuildQueue = function(force, listOnly)
     ClearQueue()
+    queueSkippedUncached = false
     if not force and not SellEnabled() then
         return
     end
@@ -977,7 +1074,7 @@ local function BuildQueue(force)
     local configuredChestID = chestCfg and tonumber(chestCfg.itemID) or nil
 
     ForEachBagSlot(function(bag, slot, index)
-        local inZone = zoneSize > 0 and index <= zoneSize
+        local inZone = (not listOnly) and zoneSize > 0 and index <= zoneSize
         local itemID = GetSlotItemID(bag, slot)
         if not itemID then
             return
@@ -996,7 +1093,12 @@ local function BuildQueue(force)
         end
 
         local texture, count, locked = GetContainerItemInfo(bag, slot)
-        if not texture or locked then
+        if not texture then
+            return
+        end
+        if locked then
+            -- Retry later during auto list sell; bag slots can stay locked briefly.
+            queueSkippedUncached = true
             return
         end
 
@@ -1012,6 +1114,7 @@ local function BuildQueue(force)
         end
         if itemPrice == nil or itemLevel == nil then
             QueryItemInfo(link or ("item:" .. tostring(itemID)))
+            queueSkippedUncached = true
             return
         end
         if itemLevel >= MIN_SKIP_ITEM_LEVEL then
@@ -1041,11 +1144,53 @@ local function BuildQueue(force)
             return
         end
 
-        if listed and itemPrice > 0 then
-            entry.action = "sell"
-            tinsert(queue, entry)
+        if listed then
+            if itemPrice > 0 then
+                entry.action = "sell"
+                tinsert(queue, entry)
+            elseif destroyUnsellable and not IsQuestItem(itemID, bag, slot) then
+                entry.action = "destroy"
+                entry.stackPrice = 0
+                tinsert(queue, entry)
+            end
         end
     end, scanLimit, order)
+end
+
+TryAutoSellList = function()
+    listSellTimer = nil
+    if not active or not merchantOpen then
+        ResetAutoListSell()
+        return
+    end
+    if not SellEnabled() or not IsBuySellTab() then
+        FinishMerchantBuyAndSummary()
+        return
+    end
+
+    BuildQueue(true, true)
+    if #queue > 0 then
+        autoListSellActive = true
+        if ChatEnabled() then
+            Print(format(
+                L["AutoVendor: list sell starting"] or "开始处理贩卖列表（%d 件队列）…",
+                #queue
+            ))
+        end
+        StartTicker(true)
+        return
+    end
+
+    if queueSkippedUncached and listSellRetries < LIST_SELL_RETRY_MAX then
+        listSellRetries = listSellRetries + 1
+        autoListSellActive = true
+        if addon.core and addon.core.ScheduleTimer then
+            listSellTimer = addon.core:ScheduleTimer(TryAutoSellList, 0.25)
+            return
+        end
+    end
+
+    FinishMerchantBuyAndSummary()
 end
 
 -- ---------------------------------------------------------------------------
@@ -1374,13 +1519,16 @@ function addon.RunAutoVendorSellNow()
         -- Keep boughtThisVisit if this merchant visit already restocked.
     end
     warnedCursor = false
+    ResetAutoListSell()
     StopTicker()
-    -- force=true builds from zone/list; sell never auto-runs on MERCHANT_SHOW.
+    -- Button processes sell zone + list. Merchant open only auto-runs the list.
     BuildQueue(true)
     if #queue == 0 then
         if ChatEnabled() then
             Print(L["AutoVendor: nothing to sell"] or "出售区/列表中没有可处理的物品。")
         end
+        -- Auto list sell may have been interrupted before restock.
+        FinishMerchantBuyAndSummary()
         return
     end
     if ChatEnabled() then
@@ -1583,28 +1731,31 @@ local function OnMerchantShow()
     end
 
     merchantOpen = true
-    -- Sell/destroy is manual only (bag "Sell Zone" button) for safety.
-    -- Opening a merchant never auto-sells.
     ClearQueue()
     StopTicker()
-
-    if not BuyEnabled() then
-        return
-    end
+    ResetAutoListSell()
 
     boughtThisVisit = false
     warnedCursor = false
     session = NewSession()
 
-    if IsBuySellTab() then
-        RunBuyRestock()
-        PrintSummary()
+    if not IsBuySellTab() then
+        return
     end
+
+    -- Sell list auto-runs on merchant open; sell zone still needs the bag button.
+    if SellEnabled() then
+        TryAutoSellList()
+        return
+    end
+
+    FinishMerchantBuyAndSummary()
 end
 
 local function OnMerchantClosed()
     merchantOpen = false
     AbortPendingDestroy(nil)
+    ResetAutoListSell()
     StopTicker()
     ClearQueue()
     PrintSummary()
@@ -1643,6 +1794,7 @@ local function OnDisable()
     active = false
     merchantOpen = false
     AbortPendingDestroy(nil)
+    ResetAutoListSell()
     StopTicker()
     ClearQueue()
     StopChestOpen(true)
@@ -1661,7 +1813,7 @@ addon:RegisterFeature(KEY, {
     end,
     desc = function()
         return L["Auto Vendor Desc"]
-            or "补货可在打开商人时自动进行；出售/摧毁仅由背包「出售区」按钮手动触发。开箱为全账号配置。"
+            or "打开商人时会自动处理贩卖列表并补货；出售区清理仍需点背包「出售区」按钮。开箱为全账号配置。"
     end,
     OnEnable = OnEnable,
     OnDisable = OnDisable,
@@ -1716,7 +1868,7 @@ addon:RegisterFeature(KEY, {
         C:AddToggle(section, {
             label = L["Enable auto sell/destroy"] or "启用出售区清理",
             desc = L["Enable auto sell/destroy desc"]
-                or "允许使用背包「出售区」按钮手动卖出/摧毁。打开商人时不会自动出售，需你亲自点按钮。",
+                or "开启后，打开商人会自动处理贩卖列表；出售区仍需打开商人后点背包「出售区」按钮。",
             getFunc = function()
                 local cfg = Cfg()
                 return not cfg or cfg.sellEnabled ~= false
@@ -1786,7 +1938,7 @@ addon:RegisterFeature(KEY, {
         C:AddToggle(section, {
             label = L["Destroy unsellable"] or "摧毁无法出售的物品",
             desc = L["Destroy unsellable desc"]
-                or "危险：仅对出售区内卖价为 0 的非任务物品永久删除，默认关闭，请慎重开启。出售区外即使卖价为 0 也不会摧毁。",
+                or "危险：对出售区内、以及贩卖列表中卖价为 0 的非任务物品永久删除，默认关闭，请慎重开启。既不在出售区、也不在贩卖列表中的物品不会被摧毁。",
             getFunc = function()
                 local cfg = Cfg()
                 return cfg and cfg.destroyUnsellable and true or false
@@ -1833,7 +1985,7 @@ addon:RegisterFeature(KEY, {
         C:AddEditBox(section, {
             label = L["Sell list"] or "贩卖列表",
             desc = L["Sell list desc"]
-                or "每行一件：Shift-点击物品链接，或直接填写物品 ID。例如 6948 或 item:6948:0:0:0。",
+                or "Shift-点击物品链接，或填写物品 ID。可连续点击多件，不必手动换行。例如 6948 或 item:6948:0:0:0。打开商人时自动卖出；卖不掉的物品仅在开启「摧毁无法出售的物品」时摧毁。",
             multiline = 8,
             width = 1.7,
             getFunc = function()
@@ -1861,7 +2013,7 @@ addon:RegisterFeature(KEY, {
         C:AddDescription(
             section,
             L["Auto Vendor Help"]
-                or "出售/摧毁仅由背包「出售区」按钮手动触发。装备碎片、装等 284 及以上、以及箱子本身永不出售/摧毁。流程：开箱 → 开商人 → 点出售区。"
+                or "打开商人会自动处理贩卖列表，再补货。出售区仍需点背包「出售区」按钮。装备碎片、装等 284 及以上、以及箱子本身永不出售/摧毁。流程：开箱 → 开商人（自动清列表）→ 需要时再点出售区。"
         )
         C:AddDescription(
             section,

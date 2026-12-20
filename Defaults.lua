@@ -318,7 +318,7 @@ addon.defaults = {
         chatEditHistory = {},
         -- Per-character vendor sell/buy (reagents differ by class).
         autoVendor = {
-            sellEnabled = true,           -- bag-button sell/destroy only (never auto on merchant open)
+            sellEnabled = true,           -- list auto on merchant open; sell zone still bag-button only
             buyEnabled = true,
             scanOrder = "asc",
             scanSlotLimit = 80,
