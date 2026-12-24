@@ -31,6 +31,10 @@ local PROTECT_IDS = {
     [64150] = true,
     [69501] = true,
     [65282] = true, -- 艾泽里特（开箱兑换货币）
+    [36912] = true,
+    [46110] = true,
+    [41163] = true, -- 泰坦神铁锭
+    [36913] = true, -- 萨隆邪铁锭
 }
 
 local function IsProtectedItem(itemID)
@@ -256,6 +260,8 @@ function addon.ParseAutoVendorSellList(text)
     return list
 end
 
+-- Split concatenated links/IDs onto one line each, and keep the first entry per item ID.
+-- Same ID can appear with different prefixes or random suffixes in the item link.
 local function NormalizeSellListText(text)
     text = tostring(text or "")
     text = gsub(text, "\r\n", "\n")
@@ -265,6 +271,7 @@ local function NormalizeSellListText(text)
     end
 
     local lines = {}
+    local seen = {}
     local pos = 1
     local len = #text
     while pos <= len do
@@ -283,7 +290,14 @@ local function NormalizeSellListText(text)
                 startPos, endPos = find(text, "^%d+", pos)
             end
             if startPos then
-                tinsert(lines, text:sub(startPos, endPos))
+                local token = text:sub(startPos, endPos)
+                local id = ParseItemID(token)
+                if not (id and seen[id]) then
+                    if id then
+                        seen[id] = true
+                    end
+                    tinsert(lines, token)
+                end
                 pos = endPos + 1
             else
                 pos = pos + 1
@@ -1985,7 +1999,7 @@ addon:RegisterFeature(KEY, {
         C:AddEditBox(section, {
             label = L["Sell list"] or "贩卖列表",
             desc = L["Sell list desc"]
-                or "Shift-点击物品链接，或填写物品 ID。可连续点击多件，不必手动换行。例如 6948 或 item:6948:0:0:0。打开商人时自动卖出；卖不掉的物品仅在开启「摧毁无法出售的物品」时摧毁。",
+                or "Shift-点击物品链接，或填写物品 ID。可连续点击多件，不必手动换行。例如 6948 或 item:6948:0:0:0。同一物品 ID 只保留第一次出现的记录。打开商人时自动卖出；卖不掉的物品仅在开启「摧毁无法出售的物品」时摧毁。",
             multiline = 8,
             width = 1.7,
             getFunc = function()
