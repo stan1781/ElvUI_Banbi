@@ -337,6 +337,7 @@ local function BuildOptions()
                 "chatEnhance",
                 "friendSync",
                 "friendsMenuXP",
+                    "tradeLog",
             }, false),
             equipment = BuildTabFromFeatures(L["Equipment"] or "Equipment", 5, {
                 "inspectPanel",

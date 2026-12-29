@@ -404,7 +404,13 @@ function addon.core:OnInitialize()
                 end
                 return
             end
-            -- /banbi shirt → 转发到 /shirt（兼容旧命令）
+            if cmd == "trade" then
+                if addon.TradeLog_Toggle then
+                    addon.TradeLog_Toggle()
+                end
+                return
+            end
+            -- /banbi shirt -> /shirt
             if cmd == "shirt" then
                 if addon.ShirtArtifact_HandleSlash then
                     addon.ShirtArtifact_HandleSlash(rest)

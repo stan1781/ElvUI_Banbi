@@ -276,6 +276,9 @@ addon.defaults = {
             friendSync = {
                 enabled = true,
             },
+            tradeLog = {
+                enabled = true,
+            },
             friendsMenuXP = {
                 enabled = true,
             },
@@ -355,6 +358,12 @@ addon.defaults = {
                 autoSyncOnLogin = true,
                 autoCleanOnLogin = true,
             },
+        },
+        tradeLog = {
+            records = {},
+            nextId = 1,
+            maxRecords = 500,
+            chatFeedback = true,
         },
         minimapButton = {
             hide = false,

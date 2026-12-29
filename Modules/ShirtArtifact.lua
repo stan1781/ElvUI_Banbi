@@ -91,6 +91,7 @@ local function DefaultCharDB()
         presets = {
             [1] = EmptyPreset(),
             [2] = EmptyPreset(),
+            [3] = EmptyPreset(),
         },
         lastAppliedGroup = nil,
         lastAppliedHash = nil,
@@ -146,16 +147,24 @@ local function GetCharDB()
         charDB.autoOnTalent = true
     end
     charDB.presets = charDB.presets or {}
-    charDB.presets[1] = NormalizePreset(charDB.presets[1])
-    charDB.presets[2] = NormalizePreset(charDB.presets[2])
+    do
+        local n = GetNumTalentGroups and GetNumTalentGroups() or 2
+        n = tonumber(n) or 2
+        if n < 2 then n = 2 end
+        if n < 3 and charDB.presets[3] ~= nil then n = 3 end
+        for tg = 1, n do
+            charDB.presets[tg] = NormalizePreset(charDB.presets[tg])
+        end
+    end
     if _tempCharDB then
         local temp = _tempCharDB
         if temp.autoOnTalent ~= nil then
             charDB.autoOnTalent = temp.autoOnTalent
         end
         if temp.presets then
-            charDB.presets[1] = NormalizePreset(temp.presets[1])
-            charDB.presets[2] = NormalizePreset(temp.presets[2])
+            for tg, preset in pairs(temp.presets) do
+                charDB.presets[tg] = NormalizePreset(preset)
+            end
         end
         _tempCharDB = nil
     end
@@ -185,10 +194,22 @@ end
 
 local function ActiveTalentGroup()
     local tg = GetActiveTalentGroup and GetActiveTalentGroup() or 1
-    if tg ~= 1 and tg ~= 2 then
+    tg = tonumber(tg) or 1
+    if tg < 1 then
         tg = 1
     end
     return tg
+end
+
+local function TalentGroupShortName(tg)
+    if tg == 1 then
+        return L["Shirt: primary"] or "主"
+    elseif tg == 2 then
+        return L["Shirt: secondary"] or "副"
+    elseif tg == 3 then
+        return L["Shirt: tertiary"] or "三"
+    end
+    return tostring(tg)
 end
 
 local function GetActivePreset()
@@ -1031,7 +1052,7 @@ ProcessGossip = function()
             StopRun(
                 format(
                     L["Shirt: saved preset"] or "已保存当前加点到当前天赋方案（%s）",
-                    tg == 1 and (L["Shirt: primary"] or "主") or (L["Shirt: secondary"] or "副")
+                    TalentGroupShortName(tg)
                 ),
                 true
             )

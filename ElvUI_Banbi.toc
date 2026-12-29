@@ -42,6 +42,7 @@ Modules\FriendsMenuXP\FriendsMenuXP.lua
 Modules\FriendsMenuXP\FriendsMenuXP.xml
 Modules\FriendsMenuXP_Feature.lua
 Modules\FriendSync.lua
+Modules\TradeLog.lua
 Modules\Inspect\InfoWindow.xml
 Modules\Inspect\InspectGem.lua
 Modules\Inspect\InspectEnchant.lua

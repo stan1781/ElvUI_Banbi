@@ -158,11 +158,12 @@ EH.GetCharEquipmentDB = GetCharEquipmentDB
 
 local function TalentSpecName(tg)
     tg = tonumber(tg)
-    if tg == 2 then
-        return L["Secondary talent"] or "副天赋"
-    end
     if tg == 1 then
         return L["Primary talent"] or "主天赋"
+    elseif tg == 2 then
+        return L["Secondary talent"] or "副天赋"
+    elseif tg == 3 then
+        return L["Tertiary talent"] or "第三天赋"
     end
     return tostring(tg or "")
 end
@@ -171,8 +172,17 @@ local function TalentSpecBadge(tg)
     tg = tonumber(tg)
     if tg == 2 then
         return L["Secondary talent badge"] or "副"
+    elseif tg == 3 then
+        return L["Tertiary talent badge"] or "三"
     end
     return L["Primary talent badge"] or "主"
+end
+
+local function NumTalentGroups()
+    local n = GetNumTalentGroups and GetNumTalentGroups() or 2
+    n = tonumber(n) or 2
+    if n < 1 then n = 1 end
+    return n
 end
 
 local function MigrateFromBbTools()
@@ -454,7 +464,7 @@ function EH:ShowTalentBindingMenu(button)
     end
     table.insert(menu, { text = " " })
 
-    for tg = 1, 2 do
+    for tg = 1, NumTalentGroups() do
         table.insert(menu, {
             text = string.format(L["Bind to %s"], TalentSpecName(tg)),
             notCheckable = true,
@@ -518,7 +528,7 @@ function EH:ShowTalentBindingMenu(button)
             })
         end
     end
-    for tg = 1, 2 do
+    for tg = 1, NumTalentGroups() do
         table.insert(menu, {
             text = string.format(L["Bind as challenge set (≥%d) · %s"], minLv, TalentSpecName(tg)),
             notCheckable = true,
