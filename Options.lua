@@ -310,6 +310,20 @@ local function BuildOptions()
                         end
                     end,
                 }
+                general.args.tradeLogMinimapButton = {
+                    type = "toggle",
+                    name = L["Show trade log minimap button"],
+                    desc = L["Show trade log minimap button desc"],
+                    order = 0.1,
+                    get = function()
+                        return not addon.IsTradeLogMinimapButtonShown or addon:IsTradeLogMinimapButtonShown()
+                    end,
+                    set = function(_, value)
+                        if addon.SetTradeLogMinimapButtonShown then
+                            addon:SetTradeLogMinimapButtonShown(value and true or false)
+                        end
+                    end,
+                }
                 general.args.dayTime = {
                     type = "toggle",
                     name = L["Lock day time"] or "固定一天中的时间",

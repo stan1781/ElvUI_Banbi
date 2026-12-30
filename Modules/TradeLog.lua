@@ -15,8 +15,14 @@ local listFrame
 local detailFrame
 local currentTrade
 local filterChar = "ALL" -- ALL | charKey
+local filterChosen = false
 local onlyComplete = false
 local scrollOffset = 0
+
+-- List-only width; the window grows to the right by DETAIL_WIDTH while a detail is open.
+local LIST_WIDTH = 540
+local DETAIL_WIDTH = 470
+local detailTradeId = nil
 
 local RESULT_SHORT = {
     complete = "成功",
@@ -154,7 +160,13 @@ local function Curr()
     return currentTrade
 end
 
-local function UpdateItemInfo(id, unit, items)
+local tradeWindowOpen = false
+
+local function TradeWindowVisible()
+    return tradeWindowOpen and TradeFrame and TradeFrame:IsShown()
+end
+
+local function UpdateItemInfo(id, unit, items, keepMissing)
     local infoFunc = _G["GetTrade" .. unit .. "ItemInfo"]
     local linkFunc = _G["GetTrade" .. unit .. "ItemLink"]
     if not infoFunc or not linkFunc then
@@ -169,7 +181,9 @@ local function UpdateItemInfo(id, unit, items)
     end
 
     if not name then
-        items[id] = nil
+        if not keepMissing then
+            items[id] = nil
+        end
         return
     end
 
@@ -181,12 +195,70 @@ local function UpdateItemInfo(id, unit, items)
         enchantment = enchantment,
         itemLink = linkFunc(id),
     }
+    local trade = Curr()
+    local held
+    if unit == "Target" then
+        held = trade.heldTargetItems
+    else
+        held = trade.heldPlayerItems
+    end
+    if type(held) ~= "table" then
+        held = {}
+        if unit == "Target" then
+            trade.heldTargetItems = held
+        else
+            trade.heldPlayerItems = held
+        end
+    end
+    held[id] = {
+        name = name,
+        texture = texture,
+        numItems = numItems,
+        isUsable = isUsable,
+        enchantment = enchantment,
+        itemLink = linkFunc(id),
+    }
 end
 
-local function UpdateMoney()
+local function UpdateMoney(keepIfCleared)
     local t = Curr()
-    t.playerMoney = GetPlayerTradeMoney() or 0
-    t.targetMoney = GetTargetTradeMoney() or 0
+    local playerMoney = GetPlayerTradeMoney() or 0
+    local targetMoney = GetTargetTradeMoney() or 0
+    if keepIfCleared and playerMoney == 0 and targetMoney == 0 and ((t.playerMoney or 0) > 0 or (t.targetMoney or 0) > 0) then
+        return
+    end
+    t.playerMoney = playerMoney
+    t.targetMoney = targetMoney
+    if playerMoney > 0 then
+        t.heldPlayerMoney = playerMoney
+    end
+    if targetMoney > 0 then
+        t.heldTargetMoney = targetMoney
+    end
+end
+
+local function SnapshotTradeContents(allowClear)
+    local t = Curr()
+    local keepMissing = not allowClear
+    for i = 1, 7 do
+        UpdateItemInfo(i, "Player", t.playerItems, keepMissing)
+        UpdateItemInfo(i, "Target", t.targetItems, keepMissing)
+    end
+    UpdateMoney(keepMissing)
+end
+
+local function AcceptUpdateWouldWipe()
+    local any = false
+    for i = 1, 7 do
+        local playerName = GetTradePlayerItemInfo(i)
+        local targetName = GetTradeTargetItemInfo(i)
+        if playerName or targetName then
+            any = true
+            break
+        end
+    end
+    local money = (GetPlayerTradeMoney() or 0) + (GetTargetTradeMoney() or 0)
+    return (not any) and money == 0
 end
 
 local function AnalyseCancelReason()
@@ -324,6 +396,37 @@ local function LogTradeAndReset()
         trade.reason = AnalyseCancelReason()
     end
 
+    SnapshotTradeContents(false)
+
+    if trade.result == "complete" then
+        local function RestoreHeld(current, held)
+            if type(held) ~= "table" then
+                return current
+            end
+            if type(current) ~= "table" then
+                current = {}
+            end
+            for id, it in pairs(held) do
+                if not current[id] then
+                    current[id] = it
+                end
+            end
+            return current
+        end
+        trade.playerItems = RestoreHeld(trade.playerItems, trade.heldPlayerItems)
+        trade.targetItems = RestoreHeld(trade.targetItems, trade.heldTargetItems)
+        if (trade.playerMoney or 0) == 0 and (trade.heldPlayerMoney or 0) > 0 then
+            trade.playerMoney = trade.heldPlayerMoney
+        end
+        if (trade.targetMoney or 0) == 0 and (trade.heldTargetMoney or 0) > 0 then
+            trade.targetMoney = trade.heldTargetMoney
+        end
+    end
+    trade.heldPlayerItems = nil
+    trade.heldTargetItems = nil
+    trade.heldPlayerMoney = nil
+    trade.heldTargetMoney = nil
+
     if trade.who then
         local db = EnsureDB()
         trade.id = db.nextId or 1
@@ -372,16 +475,24 @@ local function OnEvent(_, event, arg1)
 
     if event == "TRADE_CLOSED" or event == "TRADE_REQUEST_CANCEL" or event == "TRADE_SHOW" then
         table.insert(Curr().events, event)
+    elseif event == "TRADE_PLAYER_ITEM_CHANGED" then
+        UpdateItemInfo(arg1, "Player", Curr().playerItems, not TradeWindowVisible())
     elseif event == "TRADE_TARGET_ITEM_CHANGED" then
-        UpdateItemInfo(arg1, "Target", Curr().targetItems)
+        UpdateItemInfo(arg1, "Target", Curr().targetItems, not TradeWindowVisible())
     elseif event == "TRADE_MONEY_CHANGED" then
-        UpdateMoney()
+        UpdateMoney(not TradeWindowVisible())
     elseif event == "TRADE_ACCEPT_UPDATE" then
-        for i = 1, 7 do
-            UpdateItemInfo(i, "Player", Curr().playerItems)
-            UpdateItemInfo(i, "Target", Curr().targetItems)
+        -- A successful trade can clear the slots and fire this before the completion message.
+        -- If every slot and both money amounts are already empty, keep the last recorded contents.
+        if AcceptUpdateWouldWipe() then
+            SnapshotTradeContents(false)
+        else
+            SnapshotTradeContents(TradeWindowVisible())
         end
-        UpdateMoney()
+    end
+
+    if event == "TRADE_CLOSED" then
+        tradeWindowOpen = false
     end
 
     if event == "TRADE_REQUEST_CANCEL" then
@@ -395,6 +506,7 @@ local function OnEvent(_, event, arg1)
     end
 
     if event == "TRADE_SHOW" then
+        tradeWindowOpen = true
         Curr().who = TradeUnitName("NPC")
         Curr().player = UnitName("player")
         Curr().realm = (GetRealmName and GetRealmName()) or "?"
@@ -422,7 +534,15 @@ local function ApplyElvUISkin(frame)
     end
 end
 
+local function EnsureFilter()
+    if not filterChosen then
+        filterChar = CharKey()
+        filterChosen = true
+    end
+end
+
 local function FilteredRecords()
+    EnsureFilter()
     local db = EnsureDB()
     local out = {}
     for i = #db.records, 1, -1 do
@@ -441,6 +561,9 @@ end
 local function UniqueCharKeys()
     local db = EnsureDB()
     local seen, list = {}, {}
+    local current = CharKey()
+    seen[current] = true
+    list[#list + 1] = current
     for i = 1, #db.records do
         local key = db.records[i] and db.records[i].charKey
         if key and not seen[key] then
@@ -476,14 +599,71 @@ local function CreateItemSlot(parent, name)
     return f
 end
 
+local function ParentScale(f)
+    local fs = f:GetEffectiveScale() or 1
+    local ps = UIParent:GetEffectiveScale() or 1
+    if fs == 0 or ps == 0 then
+        return 1
+    end
+    return fs / ps
+end
+
+-- Re-anchor by the top-left corner so a width change grows or shrinks the right edge only.
+local function PinTopLeft(f)
+    local left, top = f:GetLeft(), f:GetTop()
+    if not left or not top then
+        return
+    end
+    local scale = ParentScale(f)
+    f:ClearAllPoints()
+    f:SetPoint("TOPLEFT", UIParent, "TOPLEFT", left * scale, top * scale - UIParent:GetHeight())
+end
+
+local function SetWindowWidth(f, width)
+    if not f or math.abs((f:GetWidth() or 0) - width) < 0.5 then
+        return
+    end
+    PinTopLeft(f)
+    f:SetWidth(width)
+    -- If the right edge is past the screen, move the whole window left; the detail never covers the list.
+    local right, left, top = f:GetRight(), f:GetLeft(), f:GetTop()
+    if right and left and top then
+        local scale = ParentScale(f)
+        local overflow = right * scale - UIParent:GetWidth()
+        if overflow > 0 then
+            local shift = math.min(overflow, math.max(0, left * scale))
+            if shift > 0 then
+                f:ClearAllPoints()
+                f:SetPoint("TOPLEFT", UIParent, "TOPLEFT", left * scale - shift, top * scale - UIParent:GetHeight())
+            end
+        end
+    end
+end
+
+local function CollapseDetail()
+    detailTradeId = nil
+    if detailFrame and detailFrame:IsShown() then
+        detailFrame:Hide()
+    end
+    if listFrame then
+        SetWindowWidth(listFrame, LIST_WIDTH)
+        if listFrame.rows then
+            for i = 1, LIST_ROWS do
+                listFrame.rows[i]:UnlockHighlight()
+            end
+        end
+    end
+end
+
 local function ShowDetail(trade)
     if not detailFrame then
         return
     end
     if not trade then
-        detailFrame:Hide()
+        CollapseDetail()
         return
     end
+    detailTradeId = trade.id
 
     detailFrame.title:SetText(string.format("%s  <->  %s", trade.player or "?", trade.who or "?"))
     detailFrame.meta:SetText(string.format("%s  |  %s  |  %s", trade.when or "?", trade.where or "?", RESULT_TEXT[trade.result] or (trade.result or "?")))
@@ -536,6 +716,7 @@ local function ShowDetail(trade)
     FillSide("give", trade.playerItems)
     FillSide("recv", trade.targetItems)
     detailFrame:Show()
+    SetWindowWidth(listFrame, LIST_WIDTH + DETAIL_WIDTH)
 end
 
 function addon.TradeLog_RefreshList()
@@ -561,9 +742,13 @@ function addon.TradeLog_RefreshList()
             row.trade = trade
             row.time:SetText(trade.when or "")
             row.who:SetText(trade.who or "?")
-            row.zone:SetText(trade.where or "")
             row.result:SetText(RESULT_SHORT[trade.result] or (trade.result or "?"))
             row.char:SetText(trade.charKey or "")
+            if detailTradeId ~= nil and trade.id == detailTradeId then
+                row:LockHighlight()
+            else
+                row:UnlockHighlight()
+            end
             if trade.result == "complete" then
                 row.time:SetTextColor(1, 0.82, 0)
                 row.who:SetTextColor(1, 1, 1)
@@ -595,18 +780,23 @@ local function EnsureDetailFrame()
     if detailFrame then
         return detailFrame
     end
-    local f = CreateFrame("Frame", "ElvUI_Banbi_TradeLogDetail", UIParent)
-    f:SetSize(560, 360)
-    f:SetPoint("CENTER", 180, 40)
-    f:SetFrameStrata("DIALOG")
-    f:SetMovable(true)
+    if not listFrame then
+        return nil
+    end
+    -- Detail pane lives inside the list window, to the right of the list.
+    local f = CreateFrame("Frame", "ElvUI_Banbi_TradeLogDetail", listFrame)
+    f:SetPoint("TOPLEFT", listFrame, "TOPLEFT", LIST_WIDTH, 0)
+    f:SetPoint("BOTTOMLEFT", listFrame, "BOTTOMLEFT", LIST_WIDTH, 0)
+    f:SetWidth(DETAIL_WIDTH)
+    f:SetFrameLevel(listFrame:GetFrameLevel() + 2)
     f:EnableMouse(true)
-    f:RegisterForDrag("LeftButton")
-    f:SetScript("OnDragStart", function(self) self:StartMoving() end)
-    f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
-    f:SetClampedToScreen(true)
     table.insert(UISpecialFrames, f:GetName())
-    ApplyElvUISkin(f)
+
+    f.divider = f:CreateTexture(nil, "ARTWORK")
+    f.divider:SetTexture(1, 1, 1, 0.15)
+    f.divider:SetWidth(1)
+    f.divider:SetPoint("TOPLEFT", 0, -10)
+    f.divider:SetPoint("BOTTOMLEFT", 0, 10)
 
     f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     f.title:SetPoint("TOP", 0, -12)
@@ -618,27 +808,39 @@ local function EnsureDetailFrame()
     f.reason:SetPoint("TOP", f.meta, "BOTTOM", 0, -2)
     f.reason:SetTextColor(1, 0.5, 0.5)
 
+    -- Sits left of the window close button, which is at the window's top-right corner.
     local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    close:SetPoint("TOPRIGHT", -2, -2)
+    close:SetPoint("TOPRIGHT", -40, -2)
+    close:SetScript("OnClick", function()
+        CollapseDetail()
+    end)
 
     f.giveMoney = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     f.giveMoney:SetPoint("TOPLEFT", 16, -55)
     f.recvMoney = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    f.recvMoney:SetPoint("TOPLEFT", 290, -55)
+    f.recvMoney:SetPoint("TOPLEFT", 246, -55)
 
     local giveHeader = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     giveHeader:SetPoint("TOPLEFT", 16, -78)
     giveHeader:SetText("|cffffcccc" .. (L["Gave"] or "交出") .. "|r")
     local recvHeader = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    recvHeader:SetPoint("TOPLEFT", 290, -78)
+    recvHeader:SetPoint("TOPLEFT", 246, -78)
     recvHeader:SetText("|cffccffcc" .. (L["Received"] or "收到") .. "|r")
 
     for i = 1, 7 do
         f["give" .. i] = CreateItemSlot(f, "ElvUI_Banbi_TradeLogGive" .. i)
+        f["give" .. i]:SetSize(220, 18)
         f["give" .. i]:SetPoint("TOPLEFT", 16, -95 - (i - 1) * 22)
         f["recv" .. i] = CreateItemSlot(f, "ElvUI_Banbi_TradeLogRecv" .. i)
-        f["recv" .. i]:SetPoint("TOPLEFT", 290, -95 - (i - 1) * 22)
+        f["recv" .. i]:SetSize(214, 18)
+        f["recv" .. i]:SetPoint("TOPLEFT", 246, -95 - (i - 1) * 22)
     end
+
+    f:SetScript("OnHide", function()
+        if detailTradeId ~= nil then
+            CollapseDetail()
+        end
+    end)
 
     detailFrame = f
     f:Hide()
@@ -649,10 +851,8 @@ local function EnsureListFrame()
     if listFrame then
         return listFrame
     end
-    EnsureDetailFrame()
-
     local f = CreateFrame("Frame", "ElvUI_Banbi_TradeLogFrame", UIParent)
-    f:SetSize(720, 340)
+    f:SetSize(LIST_WIDTH, 340)
     f:SetPoint("CENTER", -40, 20)
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
@@ -665,7 +865,7 @@ local function EnsureListFrame()
     ApplyElvUISkin(f)
 
     local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOP", 0, -12)
+    title:SetPoint("TOP", f, "TOPLEFT", LIST_WIDTH / 2, -12)
     title:SetText(L["Trade Log"] or "交易记录")
 
     f.countText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -673,6 +873,8 @@ local function EnsureListFrame()
 
     local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", -2, -2)
+    -- Detail pane is a mouse-enabled child at level +2, so keep the window close button above it.
+    close:SetFrameLevel(f:GetFrameLevel() + 6)
 
     local filterLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     filterLabel:SetPoint("TOPLEFT", 16, -48)
@@ -686,6 +888,7 @@ local function EnsureListFrame()
         info.text = L["All characters"] or "全部角色"
         info.checked = (filterChar == "ALL")
         info.func = function()
+            filterChosen = true
             filterChar = "ALL"
             UIDropDownMenu_SetText(filterBtn, info.text)
             scrollOffset = 0
@@ -700,6 +903,7 @@ local function EnsureListFrame()
             info.text = key
             info.checked = (filterChar == key)
             info.func = function()
+                filterChosen = true
                 filterChar = key
                 UIDropDownMenu_SetText(filterBtn, key)
                 scrollOffset = 0
@@ -708,7 +912,8 @@ local function EnsureListFrame()
             UIDropDownMenu_AddButton(info)
         end
     end)
-    UIDropDownMenu_SetText(filterBtn, L["All characters"] or "全部角色")
+    EnsureFilter()
+    UIDropDownMenu_SetText(filterBtn, (filterChar ~= "ALL" and filterChar) or (L["All characters"] or "全部角色"))
     f.filterBtn = filterBtn
 
     local completeCB = CreateFrame("CheckButton", "ElvUI_Banbi_TradeLogOnlyComplete", f, "UICheckButtonTemplate")
@@ -724,7 +929,7 @@ local function EnsureListFrame()
 
     local clearBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     clearBtn:SetSize(90, 22)
-    clearBtn:SetPoint("TOPRIGHT", -36, -48)
+    clearBtn:SetPoint("TOPLEFT", f, "TOPLEFT", LIST_WIDTH - 126, -48)
     clearBtn:SetText(L["Clear all"] or "清空记录")
     clearBtn:SetScript("OnClick", function()
         StaticPopup_Show("ELVUI_BANBI_TRADELOG_CLEAR")
@@ -738,15 +943,14 @@ local function EnsureListFrame()
         return fs
     end
     Header(L["Time"] or "时间", 16)
-    Header(L["Partner"] or "对象", 160)
-    Header(L["Zone"] or "地点", 280)
-    Header(L["Result"] or "结果", 420)
-    Header(L["Character"] or "角色", 480)
+    Header(L["Partner"] or "对象", 156)
+    Header(L["Result"] or "结果", 272)
+    Header(L["Character"] or "角色", 322)
 
     f.rows = {}
     for i = 1, LIST_ROWS do
         local row = CreateFrame("Button", "ElvUI_Banbi_TradeLogRow" .. i, f)
-        row:SetSize(680, ROW_HEIGHT)
+        row:SetSize(LIST_WIDTH - 40, ROW_HEIGHT)
         row:SetPoint("TOPLEFT", 12, -95 - (i - 1) * ROW_HEIGHT)
         row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
 
@@ -756,28 +960,28 @@ local function EnsureListFrame()
         row.time:SetJustifyH("LEFT")
 
         row.who = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        row.who:SetPoint("LEFT", 148, 0)
-        row.who:SetWidth(120)
+        row.who:SetPoint("LEFT", 144, 0)
+        row.who:SetWidth(112)
         row.who:SetJustifyH("LEFT")
 
-        row.zone = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        row.zone:SetPoint("LEFT", 268, 0)
-        row.zone:SetWidth(130)
-        row.zone:SetJustifyH("LEFT")
-
         row.result = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        row.result:SetPoint("LEFT", 408, 0)
-        row.result:SetWidth(50)
+        row.result:SetPoint("LEFT", 260, 0)
+        row.result:SetWidth(46)
         row.result:SetJustifyH("LEFT")
 
         row.char = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        row.char:SetPoint("LEFT", 468, 0)
-        row.char:SetWidth(200)
+        row.char:SetPoint("LEFT", 310, 0)
+        row.char:SetWidth(180)
         row.char:SetJustifyH("LEFT")
 
         row:SetScript("OnClick", function(self)
             if self.trade then
-                ShowDetail(self.trade)
+                if detailTradeId ~= nil and detailTradeId == self.trade.id and detailFrame and detailFrame:IsShown() then
+                    CollapseDetail()
+                else
+                    ShowDetail(self.trade)
+                    addon.TradeLog_RefreshList()
+                end
             end
         end)
         row:SetScript("OnEnter", function(self)
@@ -803,8 +1007,8 @@ local function EnsureListFrame()
     end
 
     local scroll = CreateFrame("Slider", "ElvUI_Banbi_TradeLogScroll", f, "UIPanelScrollBarTemplate")
-    scroll:SetPoint("TOPRIGHT", -8, -95)
-    scroll:SetPoint("BOTTOMRIGHT", -8, 16)
+    scroll:SetPoint("TOPLEFT", f, "TOPLEFT", LIST_WIDTH - 26, -95)
+    scroll:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", LIST_WIDTH - 26, 16)
     scroll:SetMinMaxValues(0, 0)
     scroll:SetValueStep(1)
     scroll:SetScript("OnValueChanged", function(self, value)
@@ -825,7 +1029,12 @@ local function EnsureListFrame()
         addon.TradeLog_RefreshList()
     end)
 
+    f:SetScript("OnHide", function()
+        CollapseDetail()
+    end)
+
     listFrame = f
+    EnsureDetailFrame()
     f:Hide()
     return f
 end
@@ -834,9 +1043,6 @@ function addon.TradeLog_Toggle()
     EnsureListFrame()
     if listFrame:IsShown() then
         listFrame:Hide()
-        if detailFrame then
-            detailFrame:Hide()
-        end
     else
         listFrame:Show()
         addon.TradeLog_RefreshList()
@@ -875,6 +1081,7 @@ local EVENTS = {
     "TRADE_REQUEST_CANCEL",
     "TRADE_MONEY_CHANGED",
     "TRADE_TARGET_ITEM_CHANGED",
+    "TRADE_PLAYER_ITEM_CHANGED",
     "TRADE_ACCEPT_UPDATE",
     "UI_INFO_MESSAGE",
     "UI_ERROR_MESSAGE",
@@ -886,6 +1093,19 @@ local function EnsureEventFrame()
     end
     eventFrame = CreateFrame("Frame", "ElvUI_Banbi_TradeLogEvents")
     eventFrame:SetScript("OnEvent", OnEvent)
+    eventFrame:SetScript("OnUpdate", function(self, elapsed)
+        if not active or not TradeFrame or not TradeFrame:IsShown() then
+            return
+        end
+        self.elapsed = (self.elapsed or 0) + elapsed
+        if self.elapsed < 0.1 then
+            return
+        end
+        self.elapsed = 0
+        -- Keep the last items seen while the trade window is open.
+        -- Do not treat an empty slot here as a removal; completion can clear slots before the window hides.
+        SnapshotTradeContents(false)
+    end)
     return eventFrame
 end
 
@@ -962,9 +1182,215 @@ addon:RegisterFeature(KEY, {
                 db.maxRecords = val
                 TrimRecords(db)
                 if listFrame and listFrame:IsShown() then
-                    addon.TradeLog_RefreshList()
+                        addon.TradeLog_RefreshList()
                 end
             end,
         })
     end,
 })
+
+do
+    -- Minimap button for the trade log, independent of the Banbi settings button.
+
+    local CreateFrame = CreateFrame
+    local GetCursorPosition = GetCursorPosition
+    local Minimap = Minimap
+    local GameTooltip = GameTooltip
+    local cos, sin, abs, max = math.cos, math.sin, math.abs, math.max
+    local deg, rad, atan2 = math.deg, math.rad, math.atan2
+
+    local button
+    local ICON = "Interface\\Icons\\INV_Misc_Coin_02"
+    local DEFAULT_ANGLE = 135
+
+    local function InitialAngle()
+        local other = addon.db.global.minimapButton
+        local otherAngle = (type(other) == "table" and type(other.angle) == "number") and other.angle or 225
+        local candidates = { DEFAULT_ANGLE, 45, 315, 180, 270, 90, 0, 225 }
+        for i = 1, #candidates do
+            local diff = abs((candidates[i] - otherAngle + 180) % 360 - 180)
+            if diff >= 30 then
+                return candidates[i]
+            end
+        end
+        return DEFAULT_ANGLE
+    end
+
+    local function Cfg()
+        if not addon.db or not addon.db.global then
+            return nil
+        end
+        local cfg = addon.db.global.tradeLogMinimapButton
+        if type(cfg) ~= "table" then
+            cfg = { hide = false, angle = InitialAngle() }
+            addon.db.global.tradeLogMinimapButton = cfg
+        end
+        if type(cfg.angle) ~= "number" then
+            cfg.angle = InitialAngle()
+        end
+        return cfg
+    end
+
+    function addon:IsTradeLogMinimapButtonShown()
+        local cfg = Cfg()
+        return not cfg or cfg.hide ~= true
+    end
+
+    local function UpdatePosition()
+        if not button or not Minimap then
+            return
+        end
+        local cfg = Cfg()
+        local angle = rad((cfg and cfg.angle) or DEFAULT_ANGLE)
+        local x, y = cos(angle), sin(angle)
+        local shape = (GetMinimapShape and GetMinimapShape()) or "ROUND"
+        if shape ~= "ROUND" then
+            local d = max(abs(x), abs(y))
+            if d > 0 then
+                x, y = x / d, y / d
+            end
+        end
+        -- Sit just outside the ElvUI minimap backdrop.
+        local w = (Minimap:GetWidth() / 2) + 6
+        local h = (Minimap:GetHeight() / 2) + 6
+        button:ClearAllPoints()
+        button:SetPoint("CENTER", Minimap, "CENTER", x * w, y * h)
+    end
+
+    local function UpdateVisibility()
+        if not button then
+            return
+        end
+        if addon:IsTradeLogMinimapButtonShown() then
+            button:Show()
+            UpdatePosition()
+        else
+            button:Hide()
+        end
+    end
+
+    local function AngleFromCursor()
+        local mx, my = Minimap:GetCenter()
+        if not mx or not my then
+            return DEFAULT_ANGLE
+        end
+        local scale = Minimap:GetEffectiveScale()
+        local cx, cy = GetCursorPosition()
+        return deg(atan2(cy - my * scale, cx - mx * scale))
+    end
+
+    local function CreateButton()
+        if button or not Minimap then
+            return button
+        end
+
+        local btn = CreateFrame("Button", "ElvUI_BanbiTradeLogMinimapButton", Minimap)
+        btn:SetWidth(22)
+        btn:SetHeight(22)
+        btn:SetFrameStrata("MEDIUM")
+        btn:SetFrameLevel((Minimap:GetFrameLevel() or 0) + 8)
+        btn:RegisterForClicks("LeftButtonUp")
+        btn:RegisterForDrag("LeftButton")
+        btn:SetMovable(true)
+
+        if btn.SetTemplate then
+            btn:SetTemplate("Default", true)
+        else
+            btn:SetBackdrop({
+                bgFile = "Interface\\Buttons\\WHITE8X8",
+                edgeFile = "Interface\\Buttons\\WHITE8X8",
+                edgeSize = 1,
+            })
+            btn:SetBackdropColor(0.06, 0.06, 0.06, 0.9)
+            btn:SetBackdropBorderColor(23 / 255, 132 / 255, 209 / 255, 1)
+        end
+
+        local icon = btn:CreateTexture(nil, "ARTWORK")
+        icon:SetTexture(ICON)
+        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        icon:SetPoint("TOPLEFT", btn, "TOPLEFT", 2, -2)
+        icon:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -2, 2)
+        btn.icon = icon
+
+        btn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+
+        btn:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+            GameTooltip:AddLine("|cff1784d1" .. L["Trade Log"] .. "|r")
+            GameTooltip:AddLine(L["Trade log minimap button tip"], 1, 1, 1)
+            GameTooltip:AddLine(L["Minimap button tip line2"], 0.7, 0.7, 0.7)
+            GameTooltip:Show()
+        end)
+        btn:SetScript("OnLeave", function()
+            GameTooltip:Hide()
+        end)
+
+        btn:SetScript("OnMouseDown", function(self)
+            self.dragging = nil
+        end)
+        btn:SetScript("OnDragStart", function(self)
+            self.dragging = true
+            GameTooltip:Hide()
+            self:SetScript("OnUpdate", function()
+                local cfg = Cfg()
+                if cfg then
+                    cfg.angle = AngleFromCursor()
+                end
+                UpdatePosition()
+            end)
+        end)
+        btn:SetScript("OnDragStop", function(self)
+            self:SetScript("OnUpdate", nil)
+            UpdatePosition()
+        end)
+        btn:SetScript("OnClick", function(self)
+            if self.dragging then
+                self.dragging = nil
+                return
+            end
+            if addon.TradeLog_Toggle then
+                addon.TradeLog_Toggle()
+            end
+        end)
+
+        button = btn
+        return btn
+    end
+
+    function addon:EnsureTradeLogMinimapButton()
+        if not Minimap then
+            return
+        end
+        CreateButton()
+        UpdateVisibility()
+    end
+
+    function addon:SetTradeLogMinimapButtonShown(shown)
+        local cfg = Cfg()
+        if cfg then
+            cfg.hide = not shown
+        end
+        if not button then
+            addon:EnsureTradeLogMinimapButton()
+        else
+            UpdateVisibility()
+        end
+    end
+
+    local init = CreateFrame("Frame")
+    -- Create before PLAYER_LOGIN so ElvUI's first minimap-button grab can collect it.
+    -- ADDON_LOADED runs after AceAddon OnInitialize, so saved hide/angle are available.
+    init:RegisterEvent("ADDON_LOADED")
+    init:RegisterEvent("PLAYER_LOGIN")
+    init:SetScript("OnEvent", function(self, event, name)
+        if event == "ADDON_LOADED" then
+            if name ~= ADDON_NAME then
+                return
+            end
+            self:UnregisterEvent("ADDON_LOADED")
+        else
+            self:UnregisterEvent("PLAYER_LOGIN")
+        end
+        addon:EnsureTradeLogMinimapButton()
+    end)
+end
